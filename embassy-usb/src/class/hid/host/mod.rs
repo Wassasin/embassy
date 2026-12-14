@@ -6,7 +6,7 @@ pub mod hid_report;
 pub mod kbd;
 
 use embassy_usb_driver::host::{PipeError, UsbHostAllocator, UsbPipe, pipe};
-use embassy_usb_driver::{Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointType};
+use embassy_usb_driver::{Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointInterval, EndpointType};
 
 pub use self::hid_report::{ReportDescriptor, ReportField};
 use super::{
@@ -30,7 +30,7 @@ impl SetupPacket {
 }
 
 /// Information about a HID interface found in a configuration descriptor.
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct HidInfo {
     /// HID interface number.
@@ -72,11 +72,14 @@ pub fn find_hid(config_desc: &[u8]) -> Option<HidInfo> {
         let ep = iface
             .iter_endpoints()
             .find(|ep| ep.transfer_type() == TRANSFER_INTERRUPT && ep.is_in())?;
+        if ep.additional_transactions() != 0 {
+            return None;
+        }
 
         return Some(HidInfo {
             interface_number: iface.interface_number,
             interrupt_in_ep: ep.endpoint_address,
-            interrupt_in_mps: ep.max_packet_size,
+            interrupt_in_mps: ep.packet_size(),
             interrupt_in_interval: ep.interval,
             report_descriptor_len: report_desc_len,
         });
@@ -133,20 +136,24 @@ impl<'d, A: UsbHostAllocator<'d>> HidHost<'d, A> {
     /// then allocates the necessary channels.
     pub fn new(alloc: &A, config_desc: &[u8], enum_info: &EnumerationInfo) -> Result<Self, HidError> {
         let info = find_hid(config_desc).ok_or(HidError::NoInterface)?;
+        Self::new_with_info(alloc, info, enum_info)
+    }
 
-        let ctrl_ep_info = EndpointInfo {
-            addr: EndpointAddress::from_parts(0, UsbDirection::In),
-            ep_type: EndpointType::Control,
-            max_packet_size: enum_info.device_desc.max_packet_size0 as u16,
-            interval_ms: 0,
-        };
+    /// Allocate pipes from an already-probed [`HidInfo`].
+    pub fn new_with_info(alloc: &A, info: HidInfo, enum_info: &EnumerationInfo) -> Result<Self, HidError> {
+        let ctrl_ep_info = EndpointInfo::new(
+            EndpointAddress::from_parts(0, UsbDirection::In),
+            EndpointType::Control,
+            enum_info.device_desc.max_packet_size0 as u16,
+            EndpointInterval::NONE,
+        );
 
-        let in_ep_info = EndpointInfo {
-            addr: EndpointAddress::from_parts((info.interrupt_in_ep & 0x0F) as usize, UsbDirection::In),
-            ep_type: EndpointType::Interrupt,
-            max_packet_size: info.interrupt_in_mps,
-            interval_ms: info.interrupt_in_interval,
-        };
+        let in_ep_info = EndpointInfo::new(
+            EndpointAddress::from_parts((info.interrupt_in_ep & 0x0F) as usize, UsbDirection::In),
+            EndpointType::Interrupt,
+            info.interrupt_in_mps,
+            EndpointInterval::from_b_interval(enum_info.speed(), EndpointType::Interrupt, info.interrupt_in_interval),
+        );
 
         let device_address = enum_info.device_address;
         let split = enum_info.split();

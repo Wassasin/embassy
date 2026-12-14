@@ -9,13 +9,15 @@
 
 use super::{ClockError, Clocks, PoweredClock, WakeGuard};
 use crate::clocks::VddLevel;
+#[cfg(mcxa_espi)]
+use crate::pac::mrcc::EspiClkselMux;
 #[cfg(feature = "_mcxa5xx")]
 use crate::pac::mrcc::FlexspiClkselMux;
 #[cfg(feature = "_mcxa5xx")]
 use crate::pac::mrcc::WwdtClkselMux;
 use crate::pac::mrcc::{
-    AdcClkselMux, ClkdivHalt, ClkdivReset, ClkdivUnstab, CtimerClkselMux, DacClkselMux, FclkClkselMux,
-    FlexcanClkselMux, Lpi2cClkselMux, LpspiClkselMux, LpuartClkselMux, OstimerClkselMux,
+    AdcClkselMux, CtimerClkselMux, FlexcanClkselMux, LpuartClkselMux, OstimerClkselMux, RrClkselMux as DacClkselMux,
+    RrClkselMux as FclkClkselMux, RrClkselMux as Lpi2cClkselMux, RrClkselMux as LpspiClkselMux,
 };
 
 #[must_use]
@@ -95,15 +97,15 @@ macro_rules! apply_div4_no_sel {
         // Set up clkdiv
         $divreg.modify(|w| {
             w.set_div($conf.div.into_bits());
-            w.set_halt(ClkdivHalt::Off);
-            w.set_reset(ClkdivReset::Off);
+            w.set_halt(true);
+            w.set_reset(true);
         });
         $divreg.modify(|w| {
-            w.set_halt(ClkdivHalt::On);
-            w.set_reset(ClkdivReset::On);
+            w.set_halt(false);
+            w.set_reset(false);
         });
 
-        while $divreg.read().unstab() == ClkdivUnstab::Off {}
+        while $divreg.read().unstab() {}
 
         Ok(PreEnableParts {
             freq: $freq / $conf.div.into_divisor(),
@@ -200,6 +202,86 @@ impl Div4 {
     #[inline(always)]
     pub const fn into_divisor(self) -> u32 {
         self.0 as u32 + 1
+    }
+}
+
+/// Selectable eSPI functional clocks.
+#[cfg(mcxa_espi)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum EspiClockSel {
+    /// Undivided FRO_HF clock.
+    FroHf,
+    /// External oscillator clock.
+    #[cfg(not(feature = "sosc-as-gpio"))]
+    ClkIn,
+    /// Divided PLL1 clock.
+    Pll1ClkDiv,
+}
+
+/// Functional clock configuration for the eSPI target controller.
+#[cfg(mcxa_espi)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EspiConfig {
+    /// Required clock power state.
+    pub power: PoweredClock,
+    /// Functional clock source (the serial clock is provided by the host).
+    pub source: EspiClockSel,
+    /// Functional clock divider.
+    pub div: Div4,
+}
+
+#[cfg(mcxa_espi)]
+impl Default for EspiConfig {
+    fn default() -> Self {
+        Self {
+            power: PoweredClock::NormalEnabledDeepSleepDisabled,
+            source: EspiClockSel::FroHf,
+            div: Div4::no_div(),
+        }
+    }
+}
+
+#[cfg(all(mcxa_espi, feature = "defmt"))]
+impl defmt::Format for EspiConfig {
+    fn format(&self, f: defmt::Formatter) {
+        defmt::write!(
+            f,
+            "EspiConfig {{ power: {:?}, source: {:?}, div: {=u32} }}",
+            self.power,
+            self.source,
+            self.div.into_divisor()
+        );
+    }
+}
+
+#[cfg(mcxa_espi)]
+impl SPConfHelper for EspiConfig {
+    fn pre_enable_config(&self, clocks: &Clocks) -> Result<PreEnableParts, ClockError> {
+        let clksel = crate::pac::MRCC0.mrcc_espi0_clksel();
+        let clkdiv = crate::pac::MRCC0.mrcc_espi0_clkdiv();
+        let (freq, variant) = match self.source {
+            EspiClockSel::FroHf => (
+                clocks.ensure_fro_hf_active(&self.power)?,
+                EspiClkselMux::I1ClkrootFircGated,
+            ),
+            #[cfg(not(feature = "sosc-as-gpio"))]
+            EspiClockSel::ClkIn => (clocks.ensure_clk_in_active(&self.power)?, EspiClkselMux::I3ClkrootSosc),
+            EspiClockSel::Pll1ClkDiv => (
+                clocks.ensure_pll1_clk_div_active(&self.power)?,
+                EspiClkselMux::I6ClkrootSpllDiv,
+            ),
+        };
+        // RM 52.5: PCLK must not be slower than espi_fast_clk.
+        let pclk = clocks.ensure_cpu_system_clk_active(&self.power)?;
+        if u64::from(freq) > u64::from(pclk) * u64::from(self.div.into_divisor()) {
+            return Err(ClockError::BadConfig {
+                clock: "espi fast clock",
+                reason: "must not exceed PCLK",
+            });
+        }
+        apply_div4!(self, clksel, clkdiv, variant, freq)
     }
 }
 
@@ -665,8 +747,8 @@ impl SPConfHelper for DacConfig {
                 // HALT=1 stops the divider, RESET=1 holds it in reset, matching
                 // the CLKDIV reset value of 0x4000_0000.
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::Off);
-                    w.set_halt(ClkdivHalt::Off);
+                    w.set_reset(true);
+                    w.set_halt(true);
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -806,8 +888,8 @@ impl SPConfHelper for AdcConfig {
                     w.set_mux(AdcClkselMux::_RESERVED_7)
                 });
                 mrcc0.mrcc_adc_clkdiv().modify(|w| {
-                    w.set_reset(ClkdivReset::On);
-                    w.set_halt(ClkdivHalt::On);
+                    w.set_reset(false);
+                    w.set_halt(false);
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -885,7 +967,7 @@ pub(crate) struct LptmrConfig {
 
 impl SPConfHelper for LptmrConfig {
     fn pre_enable_config(&self, clocks: &Clocks) -> Result<PreEnableParts, ClockError> {
-        use crate::pac::mrcc::LptmrClkselMux;
+        use crate::pac::mrcc::RrClkselMux as LptmrClkselMux;
 
         let freq = match self.source {
             LptmrClockSel::Clk16K => {
@@ -953,15 +1035,15 @@ impl SPConfHelper for LptmrConfig {
         let clkdiv = crate::pac::MRCC0.mrcc_lptmr0_clkdiv();
         clksel.write(|w| w.set_mux(LptmrClkselMux::from_bits(bits)));
         clkdiv.modify(|w| {
-            w.set_halt(ClkdivHalt::Off);
-            w.set_reset(ClkdivReset::Off);
+            w.set_halt(true);
+            w.set_reset(true);
         });
         clkdiv.write(|w| {
             w.set_div(self.div.into_bits());
-            w.set_halt(ClkdivHalt::On);
-            w.set_reset(ClkdivReset::On);
+            w.set_halt(false);
+            w.set_reset(false);
         });
-        while clkdiv.read().unstab() == ClkdivUnstab::Off {}
+        while clkdiv.read().unstab() {}
         Ok(PreEnableParts {
             freq: counter,
             wake_guard: WakeGuard::for_power(&self.power),
@@ -1173,8 +1255,8 @@ impl SPConfHelper for LpspiConfig {
                 // no ClkrootFunc7, just write manually for now
                 clksel.write(|w| w.0 = 0b111);
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::Off);
-                    w.set_halt(ClkdivHalt::Off);
+                    w.set_reset(true);
+                    w.set_halt(true);
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -1427,8 +1509,8 @@ impl SPConfHelper for I3cConfig {
                 // no ClkrootFunc7, just write manually for now
                 clksel.write(|w| w.0 = 0b111);
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::Off);
-                    w.set_halt(ClkdivHalt::Off);
+                    w.set_reset(true);
+                    w.set_halt(true);
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -1564,8 +1646,8 @@ impl SPConfHelper for Lpi2cConfig {
                 // no ClkrootFunc7, just write manually for now
                 clksel.write(|w| w.0 = 0b111);
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::Off);
-                    w.set_halt(ClkdivHalt::Off);
+                    w.set_reset(true);
+                    w.set_halt(true);
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -1744,8 +1826,8 @@ impl SPConfHelper for LpuartConfig {
                 // no ClkrootFunc7, just write manually for now
                 clksel.write(|w| w.set_mux(LpuartClkselMux::_RESERVED_7));
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::On);
-                    w.set_halt(ClkdivHalt::On);
+                    w.set_reset(false);
+                    w.set_halt(false);
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -1923,8 +2005,8 @@ impl SPConfHelper for CTimerConfig {
                 // no ClkrootFunc7, just write manually for now
                 clksel.write(|w| w.set_mux(CtimerClkselMux::_RESERVED_7));
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::On);
-                    w.set_halt(ClkdivHalt::On)
+                    w.set_reset(false);
+                    w.set_halt(false)
                 });
                 return Ok(PreEnableParts::empty());
             }
@@ -2059,8 +2141,8 @@ impl SPConfHelper for CanConfig {
             CanClockSel::None => {
                 clksel.write(|w| w.set_mux(FlexcanClkselMux::_RESERVED_7));
                 clkdiv.modify(|w| {
-                    w.set_reset(ClkdivReset::On);
-                    w.set_halt(ClkdivHalt::On);
+                    w.set_reset(false);
+                    w.set_halt(false);
                 });
                 return Ok(PreEnableParts::empty());
             }

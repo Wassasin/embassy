@@ -29,7 +29,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_usb::class::uac::device::SampleWidth;
 use embassy_usb::class::uac::device::uac2::io_box::{self, Channels, FeatureUnitControls, IoBox, State};
-use embassy_usb::driver::EndpointError;
+use embassy_usb::driver::{Endpoint as _, EndpointError, EndpointIn as _, EndpointOut as _};
 use embassy_usb::{Builder, Config, UsbDeviceSpeed};
 use heapless::Deque;
 use panic_probe as _;
@@ -65,7 +65,6 @@ async fn main(_spawner: Spawner) {
     config.serial_number = Some(uid_hex());
     config.max_power = 100;
     config.max_packet_size_0 = 64;
-    config.max_speed = SPEED;
 
     let mut config_descriptor = [0; 512];
     let mut bos_descriptor = [0; 256];
@@ -104,13 +103,13 @@ async fn main(_spawner: Spawner) {
     let line_out_fut = async {
         let mut packet = [0u8; MAX_PACKET];
         loop {
-            line_out.wait_connection().await;
+            line_out.wait_enabled().await;
             info!("line out: streaming");
             loop {
-                let n = match line_out.read_packet(&mut packet).await {
+                let n = match line_out.read_transfer(&mut packet).await {
                     Ok(n) => n,
-                    Err(EndpointError::Disabled) => break,
                     Err(EndpointError::BufferOverflow) => panic!("line out packet too long"),
+                    Err(_) => break,
                 };
                 fifo.lock(|f| {
                     let mut f = f.borrow_mut();
@@ -130,7 +129,7 @@ async fn main(_spawner: Spawner) {
     let line_in_fut = async {
         let mut packet = [0u8; MAX_PACKET];
         loop {
-            line_in.wait_connection().await;
+            line_in.wait_enabled().await;
             info!("line in: streaming");
             // audio frames per USB frame: rate / 1000, the remainder carried
             let mut acc = 0u32;
@@ -149,7 +148,7 @@ async fn main(_spawner: Spawner) {
                         *b = if primed { f.pop_front().unwrap_or(0) } else { 0 };
                     }
                 });
-                if line_in.write_packet(&packet[..len]).await.is_err() {
+                if line_in.write_transfer(&packet[..len], false).await.is_err() {
                     break;
                 }
             }
@@ -159,12 +158,12 @@ async fn main(_spawner: Spawner) {
 
     let feedback_fut = async {
         loop {
-            feedback.wait_connection().await;
+            feedback.wait_enabled().await;
             // samples per frame, 16.16 (sent as 10.14)
             loop {
                 let rate = control_monitor.sample_rate_hz();
                 let value = ((rate as u64) << 16) / PACKET_RATE as u64;
-                if feedback.write_packet(value as u32).await.is_err() {
+                if feedback.write(value as u32).await.is_err() {
                     break;
                 }
             }

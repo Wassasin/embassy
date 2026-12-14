@@ -1,14 +1,15 @@
 use core::marker::PhantomData;
 
 use embassy_hal_internal::PeripheralType;
-use embassy_usb_driver::{EndpointAddress, EndpointAllocError, EndpointType, Event, Unsupported};
-pub use embassy_usb_synopsys_otg::Config;
+use embassy_usb_driver::{
+    EndpointAddress, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError, Event, Unsupported,
+};
 use embassy_usb_synopsys_otg::otg_v1::Otg;
 use embassy_usb_synopsys_otg::otg_v1::vals::Dspd;
 use embassy_usb_synopsys_otg::{
-    Bus as OtgBus, ControlPipe, Driver as OtgDriver, Endpoint, In, OtgInstance, Out, PhyType, State,
-    on_interrupt as on_interrupt_impl,
+    Bus as OtgBus, Driver as OtgDriver, OtgInstance, PhyType, State, on_interrupt as on_interrupt_impl,
 };
+pub use embassy_usb_synopsys_otg::{Config, Endpoint, In, Out};
 
 use crate::gpio::{AfType, OutputType, Speed};
 use crate::interrupt::typelevel::Interrupt;
@@ -31,7 +32,7 @@ macro_rules! config_ulpi_pins {
     ($($pin:ident),*) => {
                 critical_section::with(|_| {
             $(
-                set_as_af!($pin, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+                set_as_af!($pin, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
             )*
         })
     };
@@ -50,6 +51,24 @@ pub struct Driver<'d, T: Instance> {
 }
 
 impl<'d, T: Instance> Driver<'d, T> {
+    fn new_inner(phy_type: PhyType, ep_out_buffer: &'d mut [u8], config: Config) -> Self {
+        let instance = OtgInstance {
+            regs: T::regs(),
+            state: T::state(),
+            fifo_depth_words: T::FIFO_DEPTH_WORDS,
+            tx_fifo_count: T::state().endpoint_count() as u8,
+            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
+            phy_type,
+            hclk_gating: true,
+            calculate_trdt_fn: calculate_trdt::<T>,
+        };
+
+        Self {
+            inner: OtgDriver::new(ep_out_buffer, instance, config),
+            phantom: PhantomData,
+        }
+    }
+
     /// Initializes USB OTG peripheral with internal Full-Speed PHY.
     ///
     /// # Arguments
@@ -67,28 +86,13 @@ impl<'d, T: Instance> Driver<'d, T> {
     ) -> Self {
         #[cfg(usb_alternate_function)]
         {
-            set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-            set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+            set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
+            set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
         }
         #[cfg(not(usb_alternate_function))]
         let _ = (dp, dm);
 
-        let regs = T::regs();
-
-        let instance = OtgInstance {
-            regs,
-            state: T::state(),
-            fifo_depth_words: T::FIFO_DEPTH_WORDS,
-            tx_fifo_count: T::state().endpoint_count() as u8,
-            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
-            phy_type: PhyType::InternalFullSpeed,
-            calculate_trdt_fn: calculate_trdt::<T>,
-        };
-
-        Self {
-            inner: OtgDriver::new(ep_out_buffer, instance, config),
-            phantom: PhantomData,
-        }
+        Self::new_inner(PhyType::InternalFullSpeed, ep_out_buffer, config)
     }
 
     /// Initializes USB OTG peripheral with internal High-Speed PHY.
@@ -108,26 +112,13 @@ impl<'d, T: Instance> Driver<'d, T> {
     ) -> Self {
         #[cfg(usb_alternate_function)]
         {
-            set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-            set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+            set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
+            set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
         }
         #[cfg(not(usb_alternate_function))]
         let _ = (dp, dm);
 
-        let instance = OtgInstance {
-            regs: T::regs(),
-            state: T::state(),
-            fifo_depth_words: T::FIFO_DEPTH_WORDS,
-            tx_fifo_count: T::state().endpoint_count() as u8,
-            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
-            phy_type: PhyType::InternalHighSpeed,
-            calculate_trdt_fn: calculate_trdt::<T>,
-        };
-
-        Self {
-            inner: OtgDriver::new(ep_out_buffer, instance, config),
-            phantom: PhantomData,
-        }
+        Self::new_inner(PhyType::InternalHighSpeed, ep_out_buffer, config)
     }
 
     /// Initializes USB OTG peripheral with internal High-Speed PHY, on chips where that PHY
@@ -152,20 +143,7 @@ impl<'d, T: Instance> Driver<'d, T> {
     ) -> Self {
         assert!(T::HIGH_SPEED, "Peripheral is not capable of high-speed USB");
 
-        let instance = OtgInstance {
-            regs: T::regs(),
-            state: T::state(),
-            fifo_depth_words: T::FIFO_DEPTH_WORDS,
-            tx_fifo_count: T::state().endpoint_count() as u8,
-            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
-            phy_type: PhyType::InternalHighSpeed,
-            calculate_trdt_fn: calculate_trdt::<T>,
-        };
-
-        Self {
-            inner: OtgDriver::new(ep_out_buffer, instance, config),
-            phantom: PhantomData,
-        }
+        Self::new_inner(PhyType::InternalHighSpeed, ep_out_buffer, config)
     }
 
     /// Initializes USB OTG peripheral with external Full-speed PHY (usually, a High-speed PHY in Full-speed mode).
@@ -198,20 +176,7 @@ impl<'d, T: Instance> Driver<'d, T> {
             ulpi_d7
         );
 
-        let instance = OtgInstance {
-            regs: T::regs(),
-            state: T::state(),
-            fifo_depth_words: T::FIFO_DEPTH_WORDS,
-            tx_fifo_count: T::state().endpoint_count() as u8,
-            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
-            phy_type: PhyType::ExternalFullSpeed,
-            calculate_trdt_fn: calculate_trdt::<T>,
-        };
-
-        Self {
-            inner: OtgDriver::new(ep_out_buffer, instance, config),
-            phantom: PhantomData,
-        }
+        Self::new_inner(PhyType::ExternalFullSpeed, ep_out_buffer, config)
     }
 
     /// Initializes USB OTG peripheral with external High-Speed PHY.
@@ -246,62 +211,35 @@ impl<'d, T: Instance> Driver<'d, T> {
             ulpi_d7
         );
 
-        let instance = OtgInstance {
-            regs: T::regs(),
-            state: T::state(),
-            fifo_depth_words: T::FIFO_DEPTH_WORDS,
-            tx_fifo_count: T::state().endpoint_count() as u8,
-            extra_rx_fifo_words: RX_FIFO_EXTRA_SIZE_WORDS,
-            phy_type: PhyType::ExternalHighSpeed,
-            calculate_trdt_fn: calculate_trdt::<T>,
-        };
-
-        Self {
-            inner: OtgDriver::new(ep_out_buffer, instance, config),
-            phantom: PhantomData,
-        }
+        Self::new_inner(PhyType::ExternalHighSpeed, ep_out_buffer, config)
     }
 }
 
 impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
     type EndpointOut = Endpoint<'d, Out>;
     type EndpointIn = Endpoint<'d, In>;
-    type ControlPipe = ControlPipe<'d>;
     type Bus = Bus<'d, T>;
 
-    fn alloc_endpoint_in(
-        &mut self,
-        ep_type: EndpointType,
-        ep_addr: Option<EndpointAddress>,
-        max_packet_size: u16,
-        interval_ms: u8,
-    ) -> Result<Self::EndpointIn, EndpointAllocError> {
-        self.inner
-            .alloc_endpoint_in(ep_type, ep_addr, max_packet_size, interval_ms)
+    fn max_speed(&self) -> embassy_usb_driver::Speed {
+        self.inner.max_speed()
     }
 
-    fn alloc_endpoint_out(
-        &mut self,
-        ep_type: EndpointType,
-        ep_addr: Option<EndpointAddress>,
-        max_packet_size: u16,
-        interval_ms: u8,
-    ) -> Result<Self::EndpointOut, EndpointAllocError> {
-        self.inner
-            .alloc_endpoint_out(ep_type, ep_addr, max_packet_size, interval_ms)
+    fn alloc_endpoint_in(&mut self, config: &EndpointConfig) -> Result<Self::EndpointIn, EndpointAllocError> {
+        self.inner.alloc_endpoint_in(config)
     }
 
-    fn start(self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
-        let (bus, cp) = self.inner.start(control_max_packet_size);
+    fn alloc_endpoint_out(&mut self, config: &EndpointConfig) -> Result<Self::EndpointOut, EndpointAllocError> {
+        self.inner.alloc_endpoint_out(config)
+    }
 
-        (
-            Bus {
-                phantom: PhantomData,
-                inner: bus,
-                inited: false,
-            },
-            cp,
-        )
+    fn start(self, control_max_packet_size: u16) -> Self::Bus {
+        let bus = self.inner.start(control_max_packet_size);
+
+        Bus {
+            phantom: PhantomData,
+            inner: bus,
+            inited: false,
+        }
     }
 }
 
@@ -320,12 +258,12 @@ impl<'d, T: Instance> Bus<'d, T> {
         let phy_type = self.inner.phy_type();
         let _ulpien = !phy_type.internal();
 
-        #[cfg(any(stm32f2, stm32f4, stm32f7))]
+        #[cfg(any(stm32f2, rcc_f4_f407, rcc_f4_f429, rcc_f4_f446, stm32f7))]
         if T::HIGH_SPEED {
             critical_section::with(|_| {
                 let rcc = crate::pac::RCC;
-                rcc.ahb1enr().modify(|w| w.set_usb_otg_hsulpien(_ulpien));
-                rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hsulpilpen(_ulpien));
+                rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(_ulpien));
+                rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(_ulpien));
             });
         }
 
@@ -335,7 +273,10 @@ impl<'d, T: Instance> Bus<'d, T> {
             if T::HIGH_SPEED {
                 rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(_ulpien));
                 rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(_ulpien));
-            } else {
+            }
+            // Only the RM0399/RM0433 parts have the second (full-speed) OTG.
+            #[cfg(any(rcc_h7, rcc_h7rm0433))]
+            if !T::HIGH_SPEED {
                 rcc.ahb1enr().modify(|w| w.set_usb_otg_fs_ulpien(_ulpien));
                 rcc.ahb1lpenr().modify(|w| w.set_usb_otg_fs_ulpilpen(_ulpien));
             }
@@ -418,16 +359,44 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
         self.inner.poll().await
     }
 
-    fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
-        self.inner.endpoint_set_stalled(ep_addr, stalled)
+    fn control_max_packet_size(&self) -> usize {
+        self.inner.control_max_packet_size()
+    }
+
+    async fn control_data_out(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        self.inner.control_data_out(buf).await
+    }
+
+    async fn control_data_in(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        self.inner.control_data_in(data, needs_zlp).await
+    }
+
+    async fn control_accept(&mut self) {
+        self.inner.control_accept().await
+    }
+
+    async fn control_reject(&mut self) {
+        self.inner.control_reject().await
+    }
+
+    async fn control_accept_set_address(&mut self, addr: u8) {
+        self.inner.control_accept_set_address(addr).await
+    }
+
+    async fn endpoint_set_stalled(&mut self, ep_addr: EndpointAddress, stalled: bool) {
+        self.inner.endpoint_set_stalled(ep_addr, stalled).await
     }
 
     fn endpoint_is_stalled(&mut self, ep_addr: EndpointAddress) -> bool {
         self.inner.endpoint_is_stalled(ep_addr)
     }
 
-    fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
-        self.inner.endpoint_set_enabled(ep_addr, enabled)
+    async fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
+        self.inner.endpoint_set_enabled(ep_addr, enabled).await
+    }
+
+    fn endpoint_is_enabled(&mut self, ep_addr: EndpointAddress) -> bool {
+        self.inner.endpoint_is_enabled(ep_addr)
     }
 
     async fn enable(&mut self) {
@@ -473,7 +442,7 @@ pub(super) fn fsel_from_freq(freq: crate::time::Hertz) -> crate::pac::usbphyc::v
     use crate::pac::usbphyc::vals::Fsel;
 
     match freq.0 {
-        19_200_000 => Fsel::Mhz192,
+        19_200_000 => Fsel::Mhz19_2,
         20_000_000 => Fsel::Mhz20,
         24_000_000 => Fsel::Mhz24,
         _ => panic!(
@@ -481,39 +450,6 @@ pub(super) fn fsel_from_freq(freq: crate::time::Hertz) -> crate::pac::usbphyc::v
             freq.0
         ),
     }
-}
-
-/// `SYSCFG_OTGHSPHYTUNER2.COMPDISTUNE`: OTG_HS PHY disconnect threshold.
-///
-/// The PAC exposes this as a raw 3-bit value because ST's SVD does not enumerate it, and only
-/// two of the codes are defined (RM0456 §15.3.13, RM0515 §15.3.13). The HAL names them
-/// `SYSCFG_OTG_HS_PHY_DISCONNECT_5_9PERCENT` and `SYSCFG_OTG_HS_PHY_DISCONNECT_0PERCENT`.
-/// `ZeroPercent` is never written, but it is named so the encoding stays visible.
-#[cfg(any(all(stm32u5, peri_usb_otg_hs), all(stm32wba, peri_usb_otg_hs)))]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-#[allow(dead_code)]
-enum Compdistune {
-    /// +5.9%, the value ST recommends.
-    Plus5_9Percent = 0b010,
-    /// 0%, the reset value on U59x/5Ax and WBA.
-    ZeroPercent = 0b001,
-}
-
-/// `SYSCFG_OTGHSPHYTUNER2.SQRXTUNE`: OTG_HS PHY squelch threshold.
-///
-/// Only two of the codes are defined (RM0456 §15.3.13, RM0515 §15.3.13); the HAL names them
-/// `SYSCFG_OTG_HS_PHY_SQUELCH_15PERCENT` and `SYSCFG_OTG_HS_PHY_SQUELCH_0PERCENT`. See
-/// [`Compdistune`] for why the reset value is named even though it is never written.
-#[cfg(any(all(stm32u5, peri_usb_otg_hs), all(stm32wba, peri_usb_otg_hs)))]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-#[allow(dead_code)]
-enum Sqrxtune {
-    /// +15%, the value ST recommends.
-    Plus15Percent = 0b000,
-    /// 0%, the reset value on U59x/5Ax, U5Fx/5Gx and WBA.
-    ZeroPercent = 0b011,
 }
 
 /// Enable the OTG_HS PHY, with the disconnect and squelch thresholds ST recommends.
@@ -536,8 +472,8 @@ fn otghs_phy_enable() {
     });
 
     crate::pac::SYSCFG.otghsphytuner2().modify(|w| {
-        w.set_compdistune(Compdistune::Plus5_9Percent as u8);
-        w.set_sqrxtune(Sqrxtune::Plus15Percent as u8);
+        w.set_compdistune(crate::pac::syscfg::vals::Compdistune::Plus5_9percent);
+        w.set_sqrxtune(crate::pac::syscfg::vals::Sqrxtune::Plus15percent);
     });
 
     crate::pac::SYSCFG.otghsphycr().modify(|w| {
@@ -589,6 +525,8 @@ foreach_interrupt!(
                     stm32f439,
                 ) => {
                     const ENDPOINT_COUNT: usize = 4;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 8;
                 }
                 any(
                     stm32f412,
@@ -602,14 +540,22 @@ foreach_interrupt!(
                     stm32u5,
                     stm32wba,
                     stm32h7rs,
+                    // RM0517 Rev 1, §66.2.3: EP0 + 5 IN + 5 OUT.
+                    stm32h5ef,
                 ) => {
                     const ENDPOINT_COUNT: usize = 6;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 12;
                 }
                 stm32g0x1 => {
                     const ENDPOINT_COUNT: usize = 8;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 8;
                 }
                 stm32h7 => {
                     const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
                 }
                 _ => {
                     compile_error!("USB_OTG_FS peripheral is not supported by this chip.");
@@ -645,6 +591,8 @@ foreach_interrupt!(
                     stm32u5,
                     stm32wba,
                     stm32h7rs,
+                    // RM0517 Rev 1, §66.2.4: 1.25 KB of dedicated FIFO RAM.
+                    stm32h5ef,
                 ) => {
                     const FIFO_DEPTH_WORDS: u16 = 320;
                 }
@@ -693,6 +641,8 @@ foreach_interrupt!(
                     stm32f439,
                 ) => {
                     const ENDPOINT_COUNT: usize = 6;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 12;
                 }
                 any(
                     stm32f446,
@@ -702,9 +652,19 @@ foreach_interrupt!(
                     stm32h7, stm32h7rs,
                 ) => {
                     const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
                 }
                 any(stm32u5, stm32wba) => {
                     const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
+                }
+                // RM0517 Rev 1, §67.2.3: EP0 + 8 IN + 8 OUT.
+                stm32h5ef => {
+                    const ENDPOINT_COUNT: usize = 9;
+                    #[cfg(feature = "usb-host")]
+                    const HOST_CHANNEL_COUNT: usize = 16;
                 }
                 _ => {
                     compile_error!("USB_OTG_HS peripheral is not supported by this chip.");
@@ -739,6 +699,10 @@ foreach_interrupt!(
                     const FIFO_DEPTH_WORDS: u16 = 1024;
                 }
                 any(stm32u5, stm32wba) => {
+                    const FIFO_DEPTH_WORDS: u16 = 1024;
+                }
+                // RM0517 Rev 1, §67.2.4: 4 KB of dedicated FIFO RAM.
+                stm32h5ef => {
                     const FIFO_DEPTH_WORDS: u16 = 1024;
                 }
                 _ => {
@@ -809,15 +773,9 @@ foreach_interrupt!(
                 let fsel = fsel_from_freq(<Self as crate::rcc::SealedRccPeripheral>::frequency());
                 let rcc = crate::pac::RCC;
 
-                // The sequence of ST's own NUCLEO-N657X0-Q USB device example
-                // (STM32CubeN6, Ux_Device_CDC_ACM, `HAL_PCD_MspInit` + `RESET_USB_MACRO`).
-                // On silicon, USBPHYC_CR is only reachable with the OTG1 core clocked
-                // and with the USBPHYC block itself out of reset: touching it with
-                // OTG1EN off, or with bit 23 of AHB5RSTR held, stalls the bus and drops
-                // the debug port until a power cycle. Bit 23 is SYSCFGOTGHSPHY1RST in the
-                // PAC and OTG1PHYCTLRST in ST's HAL: it resets the USBPHYC registers,
-                // while OTGPHY1RST resets the PHY, which is what has to stay under reset
-                // while it is programmed (RM0486 Rev 4, §74.4.4, p. 3928).
+                // The reset sequence of RM0486 Rev 4, §72.2.2. USBPHYC_CR is only
+                // reachable with the OTG1 core clocked and OTG1PHYCTLRST released:
+                // touching it otherwise stalls the bus until a power cycle.
                 //
                 // Clocking by hand skips the RCC refcount. That is fine here: the PHY
                 // is private to its OTG core, and `common_init` enables and resets the
@@ -827,20 +785,17 @@ foreach_interrupt!(
                     w.set_otgphy1ens(true);
                 });
                 rcc.ahb5rstsr().write(|w| {
-                    w.set_syscfgotghsphy1rsts(true);
+                    w.set_otg1phyctlrsts(true);
                     w.set_otg1rsts(true);
                     w.set_otgphy1rsts(true);
                 });
-                rcc.ahb5rstcr().write(|w| w.set_syscfgotghsphy1rstc(true));
-                // "Required few clock cycles before accessing USB PHY Controller
-                // Registers" (ST's example waits 1 ms).
-                crate::wait::block_for_us(1000);
+                rcc.ahb5rstcr().write(|w| w.set_otg1phyctlrstc(true));
                 // The trims (TRIM1CR / TRIM2CR) keep their reset values, which are the
                 // recommended ones (RM0486 Rev 4, §74.5, pp. 3930-3934).
                 crate::pac::OTG1PHYCTL.cr().modify(|w| w.set_fsel(fsel));
                 rcc.ahb5rstcr().write(|w| w.set_otgphy1rstc(true));
-                // "Required few clock cycles before Releasing Reset" (1 ms again).
-                crate::wait::block_for_us(1000);
+                // PHY PLL lock time.
+                crate::wait::block_for_us(50);
                 rcc.ahb5rstcr().write(|w| w.set_otg1rstc(true));
             }
         }
@@ -899,15 +854,14 @@ foreach_interrupt!(
                     w.set_otgphy2ens(true);
                 });
                 rcc.ahb5rstsr().write(|w| {
-                    w.set_syscfgotghsphy2rsts(true);
+                    w.set_otg2phyctlrsts(true);
                     w.set_otg2rsts(true);
                     w.set_otgphy2rsts(true);
                 });
-                rcc.ahb5rstcr().write(|w| w.set_syscfgotghsphy2rstc(true));
-                crate::wait::block_for_us(1000);
+                rcc.ahb5rstcr().write(|w| w.set_otg2phyctlrstc(true));
                 crate::pac::OTG2PHYCTL.cr().modify(|w| w.set_fsel(fsel));
                 rcc.ahb5rstcr().write(|w| w.set_otgphy2rstc(true));
-                crate::wait::block_for_us(1000);
+                crate::wait::block_for_us(50);
                 rcc.ahb5rstcr().write(|w| w.set_otg2rstc(true));
             }
         }
@@ -944,7 +898,7 @@ mod host_impl {
                     use embassy_usb_synopsys_otg::host::HostStateStorage;
                     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
-                    const CH_COUNT:usize = crate::peripherals::USB_OTG_FS::ENDPOINT_COUNT;
+                    const CH_COUNT: usize = crate::peripherals::USB_OTG_FS::HOST_CHANNEL_COUNT;
                     static STATE: HostStateStorage<CH_COUNT> = HostStateStorage::new(CriticalSectionRawMutex::new());
                     STATE.as_host_state()
                 }
@@ -956,7 +910,7 @@ mod host_impl {
                     use embassy_usb_synopsys_otg::host::HostStateStorage;
                     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
-                    const CH_COUNT:usize = crate::peripherals::USB_OTG_HS::ENDPOINT_COUNT;
+                    const CH_COUNT: usize = crate::peripherals::USB_OTG_HS::HOST_CHANNEL_COUNT;
                     static STATE: HostStateStorage<CH_COUNT> = HostStateStorage::new(CriticalSectionRawMutex::new());
                     STATE.as_host_state()
                 }
@@ -995,8 +949,8 @@ mod host_impl {
         ) -> Self {
             #[cfg(usb_alternate_function)]
             {
-                set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-                set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+                set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
+                set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
             }
             #[cfg(not(usb_alternate_function))]
             let _ = (dp, dm);
@@ -1006,12 +960,12 @@ mod host_impl {
             // The ULPI clock has to be disabled for an internal PHY.
             // Left enabled, the OTG_HS core waits on an absent external ULPI PHY
             // and never enters host mode, so no downstream device is ever detected.
-            #[cfg(any(stm32f2, stm32f4, stm32f7))]
+            #[cfg(any(stm32f2, rcc_f4_f407, rcc_f4_f429, rcc_f4_f446, stm32f7))]
             if T::HIGH_SPEED {
                 critical_section::with(|_| {
                     let rcc = crate::pac::RCC;
-                    rcc.ahb1enr().modify(|w| w.set_usb_otg_hsulpien(false));
-                    rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hsulpilpen(false));
+                    rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(false));
+                    rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(false));
                 });
             }
 
@@ -1021,7 +975,10 @@ mod host_impl {
                 if T::HIGH_SPEED {
                     rcc.ahb1enr().modify(|w| w.set_usb_otg_hs_ulpien(false));
                     rcc.ahb1lpenr().modify(|w| w.set_usb_otg_hs_ulpilpen(false));
-                } else {
+                }
+                // Only the RM0399/RM0433 parts have the second (full-speed) OTG.
+                #[cfg(any(rcc_h7, rcc_h7rm0433))]
+                if !T::HIGH_SPEED {
                     rcc.ahb1enr().modify(|w| w.set_usb_otg_fs_ulpien(false));
                     rcc.ahb1lpenr().modify(|w| w.set_usb_otg_fs_ulpilpen(false));
                 }
@@ -1049,8 +1006,8 @@ mod host_impl {
         ) -> Self {
             #[cfg(usb_alternate_function)]
             {
-                set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-                set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+                set_as_af!(dp, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
+                set_as_af!(dm, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
             }
             #[cfg(not(usb_alternate_function))]
             let _ = (dp, dm);

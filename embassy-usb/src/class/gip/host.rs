@@ -67,7 +67,7 @@
 //! [MS-GIPUSB]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gipusb/
 
 use embassy_usb_driver::host::{PipeError, UsbHostAllocator, UsbPipe, pipe};
-use embassy_usb_driver::{Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointType};
+use embassy_usb_driver::{Direction as UsbDirection, EndpointAddress, EndpointInfo, EndpointInterval, EndpointType};
 
 use crate::host::descriptor::ConfigurationDescriptorChain;
 use crate::host::handler::EnumerationInfo;
@@ -212,7 +212,7 @@ impl core::error::Error for GipError {}
 // ── Descriptor discovery ─────────────────────────────────────────────────────
 
 /// Information about a GIP data interface found in a configuration descriptor.
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct GipInterfaceInfo {
     /// Interface number.
@@ -255,10 +255,13 @@ pub fn find_gip(config_desc: &[u8]) -> Option<GipInterfaceInfo> {
 
         for ep in iface.iter_endpoints() {
             if ep.transfer_type() == TRANSFER_TYPE_INTERRUPT {
+                if ep.additional_transactions() != 0 {
+                    return None;
+                }
                 if ep.is_in() {
-                    in_ep = Some((ep.endpoint_address, ep.max_packet_size, ep.interval));
+                    in_ep = Some((ep.endpoint_address, ep.packet_size(), ep.interval));
                 } else {
-                    out_ep = Some((ep.endpoint_address, ep.max_packet_size, ep.interval));
+                    out_ep = Some((ep.endpoint_address, ep.packet_size(), ep.interval));
                 }
             }
         }
@@ -506,19 +509,19 @@ impl<'d, A: UsbHostAllocator<'d>, DEV: GipDevice> GipHost<'d, A, DEV> {
 
         let info = find_gip(config_desc).ok_or(GipError::NoInterface)?;
 
-        let in_ep_info = EndpointInfo {
-            addr: EndpointAddress::from_parts((info.interrupt_in_ep & 0x0F) as usize, UsbDirection::In),
-            ep_type: EndpointType::Interrupt,
-            max_packet_size: info.interrupt_in_mps,
-            interval_ms: info.interrupt_in_interval,
-        };
+        let in_ep_info = EndpointInfo::new(
+            EndpointAddress::from_parts((info.interrupt_in_ep & 0x0F) as usize, UsbDirection::In),
+            EndpointType::Interrupt,
+            info.interrupt_in_mps,
+            EndpointInterval::from_b_interval(enum_info.speed(), EndpointType::Interrupt, info.interrupt_in_interval),
+        );
 
-        let out_ep_info = EndpointInfo {
-            addr: EndpointAddress::from_parts((info.interrupt_out_ep & 0x0F) as usize, UsbDirection::Out),
-            ep_type: EndpointType::Interrupt,
-            max_packet_size: info.interrupt_out_mps,
-            interval_ms: info.interrupt_out_interval,
-        };
+        let out_ep_info = EndpointInfo::new(
+            EndpointAddress::from_parts((info.interrupt_out_ep & 0x0F) as usize, UsbDirection::Out),
+            EndpointType::Interrupt,
+            info.interrupt_out_mps,
+            EndpointInterval::from_b_interval(enum_info.speed(), EndpointType::Interrupt, info.interrupt_out_interval),
+        );
 
         let device_address = enum_info.device_address;
         let split = enum_info.split();

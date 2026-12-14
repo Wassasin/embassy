@@ -17,6 +17,8 @@ mod consts;
 mod control;
 pub mod countries;
 mod events;
+#[cfg(feature = "host-auth")]
+mod host_auth;
 mod ioctl;
 mod runner;
 mod sdio;
@@ -34,6 +36,8 @@ use events::Events;
 use ioctl::IoctlState;
 
 pub use crate::control::{ApAuth, Config, Control, JoinAuth, JoinError, JoinOptions, ScanOptions, ScanType, Scanner};
+#[cfg(feature = "host-auth")]
+pub use crate::host_auth::pmk as wpa2_pmk;
 pub use crate::runner::Runner;
 pub use crate::sdio::SdioBus;
 pub use crate::spi::{SpiBus, SpiBusCyw43};
@@ -41,10 +45,10 @@ pub use crate::structs::BssInfo;
 
 const MTU: usize = 1514;
 
-/// Packet pool buffer size for a full received frame: 22 header bytes + 1514, word-rounded.
+/// Packet pool buffer size for a full received frame: up to 50 header bytes + 1514, word-rounded.
 ///
 /// ```ignore
-/// static POOL: StaticPool<{ cyw43::RX_BUF_SIZE }, 16, { cyw43::RX_BUF_ALIGN }> = StaticPool::new();
+/// static POOL: ConstStaticCell<StaticPool<{ cyw43::RX_BUF_SIZE }, 16, { cyw43::RX_BUF_ALIGN }>> = ConstStaticCell::new(StaticPool::new());
 /// ```
 pub const RX_BUF_SIZE: usize =
     (structs::SdpcmHeader::SIZE + RX_SDPCM_PADDING + structs::BdcHeader::SIZE + RX_BDC_DATA_OFFSET + MTU)
@@ -53,8 +57,11 @@ pub const RX_BUF_SIZE: usize =
 /// Padding after the 12-byte SDPCM header of a received frame.
 const RX_SDPCM_PADDING: usize = 2;
 
-/// BDC data offset in front of a received frame: one 32-bit word.
-const RX_BDC_DATA_OFFSET: usize = 4;
+/// Room for the BDC data offset in front of a received frame, which the
+/// firmware sets per frame in 32-bit words: up to 8. One word is common, but
+/// the BCM43430's firmware sends some full-size frames with three, which
+/// overflowed a one-word buffer and were dropped.
+const RX_BDC_DATA_OFFSET: usize = 8 * 4;
 
 /// Packet pool buffer alignment: the bus reads frames as 32-bit words.
 pub const RX_BUF_ALIGN: usize = 4;
@@ -127,6 +134,7 @@ enum ChipId {
     C43439,
     C4373,
     C43455,
+    C43430,
 }
 
 impl PartialEq<u16> for ChipId {
@@ -136,6 +144,7 @@ impl PartialEq<u16> for ChipId {
             ChipId::C4373 => 4373,
             // It reports itself as a BCM4345 (revision 6): its ChipCommon ID is 0x4345.
             ChipId::C43455 => 0x4345,
+            ChipId::C43430 => 43430,
         }) == *other
     }
 }
@@ -361,21 +370,40 @@ impl SealedChip for Cyw43455 {
     };
 }
 
+/// BCM43430 Wi-Fi + Bluetooth combo chip (ChipCommon ID 43430). Tested as revision 2 (B0,
+/// the CYW43436, with its `brcmfmac43436-sdio` firmware) on a Raspberry Pi Zero 2 W.
+///
+/// Laid out like the CYW43439: the same core addresses in its EROM, and 512 KiB of SOCSRAM
+/// (four 128 KiB banks).
+#[derive(Clone, Copy, Debug)]
+pub struct Cyw43430;
+
+impl SealedChip for Cyw43430 {
+    const ID: ChipId = ChipId::C43430;
+    const INFO: ChipInfo = Cyw43439::INFO;
+}
+
 /// Driver state.
-pub struct State {
+///
+/// `N_RX` and `N_TX` are how many packets can wait between the driver and
+/// the network stack in each direction. When the receive queue is full, the
+/// driver drops what the chip sends ("packet pool empty"), so a busy link
+/// wants more than the default 4: 32 sustains about 28 Mbit/s over SDIO
+/// where 4 manages about 2. Each slot holds one packet buffer.
+pub struct State<const N_RX: usize = 4, const N_TX: usize = 4> {
     ioctl_state: IoctlState,
-    net: NetState,
+    net: NetState<N_RX, N_TX>,
     #[cfg(feature = "bluetooth")]
     bt: bluetooth::BtState,
 }
 
-struct NetState {
-    ch: ch::State<4, 4>,
+struct NetState<const N_RX: usize, const N_TX: usize> {
+    ch: ch::State<N_RX, N_TX>,
     events: Events,
     secure_network: AtomicBool,
 }
 
-impl State {
+impl<const N_RX: usize, const N_TX: usize> State<N_RX, N_TX> {
     /// Create new driver state holder.
     pub const fn new() -> Self {
         Self {
@@ -391,7 +419,7 @@ impl State {
     }
 }
 
-impl Default for State {
+impl<const N_RX: usize, const N_TX: usize> Default for State<N_RX, N_TX> {
     fn default() -> Self {
         Self::new()
     }
@@ -400,7 +428,8 @@ impl Default for State {
 // `State` must be `Send` so it can live in a `ConstStaticCell`.
 const _: () = {
     const fn assert_send<T: Send>() {}
-    assert_send::<State>()
+    assert_send::<State>();
+    assert_send::<State<32, 32>>()
 };
 
 /// Power management modes.
@@ -491,8 +520,8 @@ pub type NetDriver<'a> = ch::Device<'a>;
 ///
 /// Returns a handle to the network device, control handle and a runner for driving the low level
 /// stack.
-pub async fn new<'a, PWR, SPI>(
-    state: &'a mut State,
+pub async fn new<'a, PWR, SPI, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
     pwr: PWR,
     spi: SPI,
     firmware: &Aligned<A4, [u8]>,
@@ -532,8 +561,8 @@ where
 ///
 /// Returns a handle to the network device, control handle and a runner for driving the low level
 /// stack.
-pub async fn new_sdio<'a, SDIO>(
-    state: &'a mut State,
+pub async fn new_sdio<'a, SDIO, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
     sdio: SDIO,
     firmware: &Aligned<A4, [u8]>,
     nvram: &Aligned<A4, [u8]>,
@@ -548,8 +577,8 @@ where
 ///
 /// Returns a handle to the network device, control handle and a runner for driving the low level
 /// stack.
-pub async fn new_43439_sdio<'a, SDIO>(
-    state: &'a mut State,
+pub async fn new_43439_sdio<'a, SDIO, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
     sdio: SDIO,
     firmware: &Aligned<A4, [u8]>,
     nvram: &Aligned<A4, [u8]>,
@@ -584,8 +613,8 @@ where
 }
 
 /// Create a new instance of the CYW4373 SDIO driver, returning an error on init failure.
-pub async fn new_4373_sdio<'a, SDIO>(
-    state: &'a mut State,
+pub async fn new_4373_sdio<'a, SDIO, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
     sdio: SDIO,
     firmware: &Aligned<A4, [u8]>,
     nvram: &Aligned<A4, [u8]>,
@@ -620,8 +649,8 @@ where
 }
 
 /// Create a new instance of the CYW43455 SDIO driver, returning an error on init failure.
-pub async fn new_43455_sdio<'a, SDIO>(
-    state: &'a mut State,
+pub async fn new_43455_sdio<'a, SDIO, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
     sdio: SDIO,
     firmware: &Aligned<A4, [u8]>,
     nvram: &Aligned<A4, [u8]>,
@@ -655,13 +684,49 @@ where
     Ok((device, control, runner))
 }
 
+/// Create a new instance of the BCM43430 SDIO driver, returning an error on init failure.
+pub async fn new_43430_sdio<'a, SDIO, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
+    sdio: SDIO,
+    firmware: &Aligned<A4, [u8]>,
+    nvram: &Aligned<A4, [u8]>,
+    freq: u32,
+) -> Result<(NetDriver<'a>, Control<'a>, Runner<'a, SdioBus<SDIO>, Cyw43430>)>
+where
+    SDIO: ::sdio::MmcBus,
+{
+    let (ch_runner, device) = ch::new(&mut state.net.ch, ch::driver::HardwareAddress::Ethernet([0; 6]), MTU);
+    let state_ch = ch_runner.state_runner();
+
+    let mut runner = Runner::new(
+        ch_runner,
+        SdioBus::new(sdio, freq),
+        Cyw43430,
+        &state.ioctl_state,
+        &state.net.events,
+        &state.net.secure_network,
+        #[cfg(feature = "bluetooth")]
+        None,
+    );
+
+    runner.init(firmware, nvram, None).await?;
+    let control = Control::new(
+        state_ch,
+        &state.net.events,
+        &state.ioctl_state,
+        &state.net.secure_network,
+    );
+
+    Ok((device, control, runner))
+}
+
 /// Create a new instance of the CYW43 driver.
 ///
 /// Returns a handle to the network device, control handle and a runner for driving the low level
 /// stack.
 #[cfg(feature = "bluetooth")]
-pub async fn new_with_bluetooth<'a, PWR, SPI>(
-    state: &'a mut State,
+pub async fn new_with_bluetooth<'a, PWR, SPI, const N_RX: usize, const N_TX: usize>(
+    state: &'a mut State<N_RX, N_TX>,
     pwr: PWR,
     spi: SPI,
     wifi_firmware: &Aligned<A4, [u8]>,
