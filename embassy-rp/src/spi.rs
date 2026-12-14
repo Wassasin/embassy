@@ -130,20 +130,18 @@ fn calc_prescs(freq: Hertz) -> Result<(u8, u8), ConfigError> {
     Ok(((presc * 2) as u8, (postdiv - 1) as u8))
 }
 
-pub(crate) fn configure_pins(pins: &mut [Option<Flex<'_>>]) {
-    for pin in pins.iter_mut().flatten() {
-        pin.set_function(1);
-        pin.write_pad(|w| {
-            #[cfg(feature = "_rp235x")]
-            w.set_iso(false);
-            w.set_schmitt(true);
-            w.set_slewfast(false);
-            w.set_ie(true);
-            w.set_od(false);
-            w.set_pue(false);
-            w.set_pde(false);
-        });
-    }
+pub(crate) fn configure_pin<M: Mode>(pin: &mut Flex<'_, M>) {
+    pin.set_function(1);
+    pin.write_pad(|w| {
+        #[cfg(feature = "_rp235x")]
+        w.set_iso(false);
+        w.set_schmitt(true);
+        w.set_slewfast(false);
+        w.set_ie(true);
+        w.set_od(false);
+        w.set_pue(false);
+        w.set_pde(false);
+    });
 }
 
 impl<'d, M: Mode> Spi<'d, M> {
@@ -175,7 +173,9 @@ impl<'d, M: Mode> Spi<'d, M> {
         p.cr1().write(|w| w.set_sse(true));
 
         let mut pins = [clk, mosi, miso, cs];
-        configure_pins(&mut pins);
+        for pin in pins.iter_mut().flatten() {
+            configure_pin(pin);
+        }
 
         Ok(Self {
             info: T::info(),

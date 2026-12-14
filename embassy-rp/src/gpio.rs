@@ -396,21 +396,6 @@ impl Future for InputFuture {
     }
 }
 
-impl Drop for InputFuture<'_> {
-    fn drop(&mut self) {
-        let pin_group = (self.pin.pin() % 8) as usize;
-        self.pin
-            .int_proc()
-            .inte((self.pin.pin() / 8) as usize)
-            .write_clear(|w| {
-                w.set_edge_high(pin_group, true);
-                w.set_edge_low(pin_group, true);
-                w.set_level_high(pin_group, true);
-                w.set_level_low(pin_group, true);
-            });
-    }
-}
-
 /// GPIO output driver.
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]

@@ -21,14 +21,15 @@ use defmt::*;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
-use embassy_rp::gpio::{Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, DMA_CH1};
+use embassy_rp::gpio::{self, Level, Output};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, DMA_CH3, PIN_1};
 use embassy_rp::{bind_interrupts, dma, spi, spi_slave};
 use embassy_time::Timer;
 use panic_probe as _;
 
 bind_interrupts!(struct Irqs {
-    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>;
+    DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>, dma::InterruptHandler<DMA_CH2>, dma::InterruptHandler<DMA_CH3>;
+    IO_IRQ_BANK0 => gpio::InterruptHandler<PIN_1>;
 });
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
@@ -43,8 +44,8 @@ async fn main(_spawner: Spawner) {
     let master_cs = Output::new(p.PIN_13, Level::High);
 
     // Slave wiring on SPI0
-    let slave_mosi = p.PIN_0; // SPI0 RX
     let slave_miso = p.PIN_3; // SPI0 TX
+    let slave_mosi = p.PIN_0; // SPI0 RX
     let slave_clk = p.PIN_2;
     let slave_cs_pin = p.PIN_1;
 
@@ -62,8 +63,7 @@ async fn main(_spawner: Spawner) {
     )
     .unwrap();
 
-    let mut slave_config = spi_slave::Config::default();
-    slave_config.phase = spi::Phase::CaptureOnSecondTransition;
+    let slave_config = spi_slave::Config::default();
     let slave_spi = spi_slave::Spi::new(
         p.SPI0,
         slave_clk,
@@ -72,8 +72,7 @@ async fn main(_spawner: Spawner) {
         slave_cs_pin,
         p.DMA_CH2,
         p.DMA_CH3,
-        p.DMA_CH4,
-        p.DMA_CH5,
+        Irqs,
         slave_config,
     );
 
@@ -102,15 +101,8 @@ async fn main(_spawner: Spawner) {
         let mut rx_buf = [0_u8; 6];
 
         loop {
-            let (received, sent) = spi.transfer(&mut rx_buf, &tx_buf).await.unwrap();
-
-            info!(
-                "Slave: sent {} received {} TX: {:x} RX: {:x}",
-                sent,
-                received,
-                &tx_buf[..sent],
-                &rx_buf[..received],
-            );
+            let received = spi.transfer(&mut rx_buf, &tx_buf).await.unwrap();
+            info!("Slave: RX: {:x} TX: {:x}", &rx_buf[..received], &tx_buf[..received]);
         }
     };
 
