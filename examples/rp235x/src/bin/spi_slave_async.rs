@@ -64,7 +64,7 @@ async fn main(_spawner: Spawner) {
     .unwrap();
 
     let slave_config = spi_slave::Config::default();
-    let slave_spi = spi_slave::Spi::new(
+    let slave_spi = spi_slave::SpiSlave::new(
         p.SPI0,
         slave_clk,
         slave_mosi,

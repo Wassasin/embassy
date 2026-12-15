@@ -75,7 +75,7 @@ impl defmt::Format for Config {
 }
 
 /// Serial Peripheral Interface in slave mode.
-pub struct Spi<'d> {
+pub struct SpiSlave<'d> {
     info: &'static Info,
     tx_dma: Option<Channel<'d, mode::Async>>,
     rx_dma: Option<Channel<'d, mode::Async>>,
@@ -84,7 +84,7 @@ pub struct Spi<'d> {
     phantom: PhantomData<&'d mut ()>,
 }
 
-impl<'d> Spi<'d> {
+impl<'d> SpiSlave<'d> {
     fn new_inner<T: Instance>(
         _spi: Peri<'d, T>,
         clk: Flex<'d>,
@@ -172,7 +172,7 @@ impl<'d> Spi<'d> {
     }
 }
 
-impl<'d> Spi<'d> {
+impl<'d> SpiSlave<'d> {
     /// Create an SPI slave driver.
     pub fn new<T: Instance, TxDma: ChannelInstance, RxDma: ChannelInstance, Cs: CsPin<T>>(
         spi: Peri<'d, T>,
@@ -344,7 +344,7 @@ impl<'d> Spi<'d> {
     }
 }
 
-impl Drop for Spi<'_> {
+impl Drop for SpiSlave<'_> {
     fn drop(&mut self) {
         self.info.regs.dmacr().write(|w| {
             w.set_rxdmae(false);
@@ -354,7 +354,7 @@ impl Drop for Spi<'_> {
     }
 }
 
-impl<'d> SetConfig for Spi<'d> {
+impl<'d> SetConfig for SpiSlave<'d> {
     type Config = Config;
     type ConfigError = core::convert::Infallible;
     fn set_config(&mut self, config: &Self::Config) -> Result<(), Self::ConfigError> {
