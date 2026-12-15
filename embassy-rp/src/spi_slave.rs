@@ -38,18 +38,23 @@ pub enum Error {
     DmaError,
     /// CS was low or changed before buffers were armed.
     NotReady,
+    /// A transfer was issued that is not supported by this driver.
+    Unsupported,
 }
 
 /// SPI configuration.
 ///
-/// Defaults to mode 1, but mode 3 is also supported.
-///
-/// Does not support mode 0 and mode 2 due to limitations in the peripheral.
-///
-/// Uses `CaptureOnSecondTransition` for multi-word transactions.
+/// Defaults to mode 1 with [Phase::CaptureOnSecondTransition] and [Polarity::IdleLow].
 #[non_exhaustive]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// SPI phase.
+    ///
+    /// Use [Phase::CaptureOnSecondTransition] for multi-word transactions.
+    ///
+    /// [Phase::CaptureOnFirstTransition] requires CS to rise for each word.
+    /// Issuing a transfer with more than one word results in [Error::Unsupported].
+    pub phase: Phase,
     /// Polarity.
     pub polarity: Polarity,
 }
@@ -57,20 +62,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            phase: Phase::CaptureOnSecondTransition,
             polarity: Polarity::IdleLow,
         }
-    }
-}
-
-#[cfg(feature = "defmt")]
-impl defmt::Format for Config {
-    fn format(&self, f: defmt::Formatter) {
-        let polarity = match self.polarity {
-            Polarity::IdleLow => defmt::intern!("IdleLow"),
-            Polarity::IdleHigh => defmt::intern!("IdleHigh"),
-        };
-
-        defmt::write!(f, "Config {{ polarity: {=istr} }}", polarity);
     }
 }
 
@@ -133,7 +127,7 @@ impl<'d> SpiSlave<'d> {
         p.cr0().write(|w| {
             w.set_dss(0b0111); // 8bit
             w.set_spo(config.polarity == Polarity::IdleHigh);
-            w.set_sph(true); // Phase::CaptureOnSecondTransition
+            w.set_sph(config.phase == Phase::CaptureOnSecondTransition);
         });
     }
 
@@ -248,8 +242,13 @@ impl<'d> SpiSlave<'d> {
     ///
     /// Will return an [Error::ReceiveOverrun] if the RX buffer is exceeded (unless the RX buffer is empty).
     ///
+    /// Will transmit unspecified bytes if the TX buffer is exceeded (not defined by the peripheral).
+    ///
     /// Will return an [Error::NotReady] if the transfer was not fully started,
     /// but the master already started the transaction by pulling CS low.
+    ///
+    /// Will return an [Error::Unsupported] when passing multibyte buffers to `rx` or `tx` when
+    /// the phase [Phase::CaptureOnFirstTransition] is configured as the peripheral does not support it.
     ///
     /// TX bytes will be clocked out regardless of an [Error::ReceiveOverrun].
     ///
@@ -258,6 +257,11 @@ impl<'d> SpiSlave<'d> {
         // Reject buffers whose lengths cannot be represented by DMA.
         if rx.len() > DMA_MAX_COUNT || tx.len() > DMA_MAX_COUNT {
             return Err(Error::BufferTooLong);
+        }
+
+        // Multi-byte transfer for [Phase::CaptureOnFirstTransition] is unsupported by the peripheral.
+        if !self.info.regs.cr0().read().sph() && (rx.len() > 1 || tx.len() > 1) {
+            return Err(Error::Unsupported);
         }
 
         // Note(ordering): no DMA transfers must be running when this is dropped.
@@ -317,7 +321,8 @@ impl<'d> SpiSlave<'d> {
         }
 
         // Check for overruns, but only if we have a receive buffer.
-        if !rx.is_empty() && self.info.regs.ris().read().rorris() {
+        // Bytes are left in the RX fifo (and the DMA did not get them out), or an actual FIFO overrun.
+        if !rx.is_empty() && (self.info.regs.ris().read().rorris() || self.info.regs.sr().read().rne()) {
             return Err(Error::ReceiveOverrun);
         }
 

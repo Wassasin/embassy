@@ -62,7 +62,8 @@ async fn main(_spawner: Spawner) {
     )
     .unwrap();
 
-    let slave_config = spi_slave::Config::default();
+    let mut slave_config = spi_slave::Config::default();
+    slave_config.phase = spi::Phase::CaptureOnSecondTransition;
     let slave_spi = spi_slave::SpiSlave::new(
         p.SPI0,
         slave_clk,
