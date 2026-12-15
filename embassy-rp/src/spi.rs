@@ -625,10 +625,18 @@ impl_instance!(SPI1, pac::dma::vals::TreqSel::Spi1Tx, pac::dma::vals::TreqSel::S
 pub trait ClkPin<T: Instance>: GpioPin {}
 /// CS pin.
 pub trait CsPin<T: Instance>: GpioPin {}
+/// TX pin.
+pub trait TxPin<T: Instance>: GpioPin {}
+/// RX pin.
+pub trait RxPin<T: Instance>: GpioPin {}
+
 /// MOSI pin.
-pub trait MosiPin<T: Instance>: GpioPin {}
+pub trait MosiPin<T>: GpioPin {}
 /// MISO pin.
-pub trait MisoPin<T: Instance>: GpioPin {}
+pub trait MisoPin<T>: GpioPin {}
+
+impl<T, I: Instance> MosiPin<I> for T where T: TxPin<I> {}
+impl<T, I: Instance> MisoPin<I> for T where T: RxPin<I> {}
 
 macro_rules! impl_pin {
     ($pin:ident, $instance:ident, $function:ident) => {
@@ -636,72 +644,72 @@ macro_rules! impl_pin {
     };
 }
 
-impl_pin!(PIN_0, SPI0, MisoPin);
+impl_pin!(PIN_0, SPI0, RxPin);
 impl_pin!(PIN_1, SPI0, CsPin);
 impl_pin!(PIN_2, SPI0, ClkPin);
-impl_pin!(PIN_3, SPI0, MosiPin);
-impl_pin!(PIN_4, SPI0, MisoPin);
+impl_pin!(PIN_3, SPI0, TxPin);
+impl_pin!(PIN_4, SPI0, RxPin);
 impl_pin!(PIN_5, SPI0, CsPin);
 impl_pin!(PIN_6, SPI0, ClkPin);
-impl_pin!(PIN_7, SPI0, MosiPin);
-impl_pin!(PIN_8, SPI1, MisoPin);
+impl_pin!(PIN_7, SPI0, TxPin);
+impl_pin!(PIN_8, SPI1, RxPin);
 impl_pin!(PIN_9, SPI1, CsPin);
 impl_pin!(PIN_10, SPI1, ClkPin);
-impl_pin!(PIN_11, SPI1, MosiPin);
-impl_pin!(PIN_12, SPI1, MisoPin);
+impl_pin!(PIN_11, SPI1, TxPin);
+impl_pin!(PIN_12, SPI1, RxPin);
 impl_pin!(PIN_13, SPI1, CsPin);
 impl_pin!(PIN_14, SPI1, ClkPin);
-impl_pin!(PIN_15, SPI1, MosiPin);
-impl_pin!(PIN_16, SPI0, MisoPin);
+impl_pin!(PIN_15, SPI1, TxPin);
+impl_pin!(PIN_16, SPI0, RxPin);
 impl_pin!(PIN_17, SPI0, CsPin);
 impl_pin!(PIN_18, SPI0, ClkPin);
-impl_pin!(PIN_19, SPI0, MosiPin);
-impl_pin!(PIN_20, SPI0, MisoPin);
+impl_pin!(PIN_19, SPI0, TxPin);
+impl_pin!(PIN_20, SPI0, RxPin);
 impl_pin!(PIN_21, SPI0, CsPin);
 impl_pin!(PIN_22, SPI0, ClkPin);
-impl_pin!(PIN_23, SPI0, MosiPin);
-impl_pin!(PIN_24, SPI1, MisoPin);
+impl_pin!(PIN_23, SPI0, TxPin);
+impl_pin!(PIN_24, SPI1, RxPin);
 impl_pin!(PIN_25, SPI1, CsPin);
 impl_pin!(PIN_26, SPI1, ClkPin);
-impl_pin!(PIN_27, SPI1, MosiPin);
-impl_pin!(PIN_28, SPI1, MisoPin);
+impl_pin!(PIN_27, SPI1, TxPin);
+impl_pin!(PIN_28, SPI1, RxPin);
 impl_pin!(PIN_29, SPI1, CsPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_30, SPI1, ClkPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_31, SPI1, MosiPin);
+impl_pin!(PIN_31, SPI1, TxPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_32, SPI0, MisoPin);
+impl_pin!(PIN_32, SPI0, RxPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_33, SPI0, CsPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_34, SPI0, ClkPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_35, SPI0, MosiPin);
+impl_pin!(PIN_35, SPI0, TxPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_36, SPI0, MisoPin);
+impl_pin!(PIN_36, SPI0, RxPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_37, SPI0, CsPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_38, SPI0, ClkPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_39, SPI0, MosiPin);
+impl_pin!(PIN_39, SPI0, TxPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_40, SPI1, MisoPin);
+impl_pin!(PIN_40, SPI1, RxPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_41, SPI1, CsPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_42, SPI1, ClkPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_43, SPI1, MosiPin);
+impl_pin!(PIN_43, SPI1, TxPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_44, SPI1, MisoPin);
+impl_pin!(PIN_44, SPI1, RxPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_45, SPI1, CsPin);
 #[cfg(feature = "rp235xb")]
 impl_pin!(PIN_46, SPI1, ClkPin);
 #[cfg(feature = "rp235xb")]
-impl_pin!(PIN_47, SPI1, MosiPin);
+impl_pin!(PIN_47, SPI1, TxPin);
 
 // ====================
 

@@ -9,8 +9,8 @@ use embassy_hal_internal::Peri;
 pub use embedded_hal_02::spi::{Phase, Polarity};
 
 use crate::dma::{Channel, ChannelInstance};
-use crate::gpio::{self, Flex};
-pub use crate::spi::{ClkPin, CsPin, Instance, MisoPin, MosiPin};
+use crate::gpio::{self, Flex, Pin as GpioPin};
+pub use crate::spi::{ClkPin, CsPin, Instance, RxPin, TxPin};
 use crate::spi::{Info, configure_pin};
 use crate::{RegExt, dma, interrupt, mode, pac};
 
@@ -177,8 +177,8 @@ impl<'d> SpiSlave<'d> {
     pub fn new<T: Instance, TxDma: ChannelInstance, RxDma: ChannelInstance, Cs: CsPin<T>>(
         spi: Peri<'d, T>,
         clk: Peri<'d, impl ClkPin<T> + 'd>,
-        mosi: Peri<'d, impl MisoPin<T> + 'd>,
-        miso: Peri<'d, impl MosiPin<T> + 'd>,
+        mosi: Peri<'d, impl MosiPin<T> + 'd>,
+        miso: Peri<'d, impl MisoPin<T> + 'd>,
         cs: Peri<'d, Cs>,
         tx_dma: Peri<'d, TxDma>,
         rx_dma: Peri<'d, RxDma>,
@@ -204,7 +204,7 @@ impl<'d> SpiSlave<'d> {
     pub fn new_rxonly<T: Instance, RxDma: ChannelInstance, Cs: CsPin<T>>(
         spi: Peri<'d, T>,
         clk: Peri<'d, impl ClkPin<T> + 'd>,
-        mosi: Peri<'d, impl MisoPin<T> + 'd>,
+        mosi: Peri<'d, impl MosiPin<T> + 'd>,
         cs: Peri<'d, Cs>,
         rx_dma: Peri<'d, RxDma>,
         irq: impl interrupt::typelevel::Binding<RxDma::Interrupt, dma::InterruptHandler<RxDma>>
@@ -215,8 +215,8 @@ impl<'d> SpiSlave<'d> {
         Self::new_inner(
             spi,
             Flex::new_unconfigured(clk),
-            None,
             Some(Flex::new_unconfigured(mosi)),
+            None,
             Flex::new_async(cs, irq),
             None,
             Some(Channel::new(rx_dma, irq)),
@@ -362,3 +362,11 @@ impl<'d> SetConfig for SpiSlave<'d> {
         Ok(())
     }
 }
+
+/// MISO pin.
+pub trait MisoPin<T>: GpioPin {}
+/// MOSI pin.
+pub trait MosiPin<T>: GpioPin {}
+
+impl<T, I: Instance> MisoPin<I> for T where T: TxPin<I> {}
+impl<T, I: Instance> MosiPin<I> for T where T: RxPin<I> {}

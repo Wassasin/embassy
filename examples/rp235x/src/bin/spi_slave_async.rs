@@ -1,11 +1,10 @@
 //! This example shows how to use SPI (Serial Peripheral Interface) master and slave in the RP235x chip.
 //! The example uses SPI mode 1 for a multi-byte transfer under one CS assertion.
 //!
-//!
 //! No specific hardware is specified in this example.
 //! Connect the following pins:
-//! Master (MISO) PIN 12 <- PIN 3 (MISO/TX) Slave
-//! Master (MOSI) PIN 11 -> PIN 0 (MOSI/RX) Slave
+//! Master (MISO/RX) PIN 12 <- PIN 3 (MISO/TX) Slave
+//! Master (MOSI/TX) PIN 11 -> PIN 0 (MOSI/RX) Slave
 //! Master (CLK)  PIN 10 -> PIN 2  (CLK) Slave
 //! Master (CS)   PIN 13 -> PIN 1   (CS) Slave
 //!
