@@ -12,7 +12,7 @@ use crate::dma::{Channel, ChannelInstance};
 use crate::gpio::{self, Flex, Pin as GpioPin};
 pub use crate::spi::{ClkPin, CsPin, Instance, RxPin, TxPin};
 use crate::spi::{Info, configure_pin};
-use crate::{RegExt, dma, interrupt, mode, pac};
+use crate::{dma, interrupt, mode, pac};
 
 // RP2040 exposes the entire transfer-count register as a u32.
 #[cfg(feature = "rp2040")]
@@ -144,20 +144,7 @@ impl<'d> SpiSlave<'d> {
         let saved_dmacr = p.dmacr().read();
 
         // Reset clears both FIFOs and overrun state; SSP has no TX FIFO clear register.
-        let is_spi0 = p.as_ptr() == pac::SPI0.as_ptr();
-        pac::RESETS.reset().write_set(|w| {
-            w.set_spi0(is_spi0);
-            w.set_spi1(!is_spi0);
-        });
-        pac::RESETS.reset().write_clear(|w| {
-            w.set_spi0(is_spi0);
-            w.set_spi1(!is_spi0);
-        });
-        while !(if is_spi0 {
-            pac::RESETS.reset_done().read().spi0()
-        } else {
-            pac::RESETS.reset_done().read().spi1()
-        }) {}
+        (info.reset_fn)();
 
         // Restore configuration, leaving SPI disabled.
         p.cr0().write_value(saved_cr0);

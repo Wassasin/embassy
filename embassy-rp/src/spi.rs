@@ -10,7 +10,7 @@ use crate::dma::{Channel, ChannelInstance};
 use crate::gpio::{Flex, Pin as GpioPin};
 use crate::mode::{Async, Blocking, Mode};
 use crate::time::Hertz;
-use crate::{dma, interrupt, mode, pac, peripherals};
+use crate::{RegExt, dma, interrupt, mode, pac, peripherals};
 
 /// SPI errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,6 +590,7 @@ impl<'d> Spi<'d, Async> {
 
 pub(crate) struct Info {
     pub(crate) regs: pac::spi::Spi,
+    pub(crate) reset_fn: fn(),
     pub(crate) tx_dreq: pac::dma::vals::TreqSel,
     pub(crate) rx_dreq: pac::dma::vals::TreqSel,
 }
@@ -603,11 +604,16 @@ pub(crate) trait SealedInstance {
 pub trait Instance: SealedInstance + PeripheralType {}
 
 macro_rules! impl_instance {
-    ($inst:ident, $tx_dreq:expr, $rx_dreq:expr) => {
+    ($inst:ident, $name:ident, $reset:ident, $tx_dreq:expr, $rx_dreq:expr) => {
         impl SealedInstance for peripherals::$inst {
             fn info() -> &'static Info {
                 static INFO: Info = Info {
                     regs: pac::$inst,
+                    reset_fn: || {
+                        pac::RESETS.reset().write_set(|w| w.$reset(true));
+                        pac::RESETS.reset().write_clear(|w| w.$reset(true));
+                        while !pac::RESETS.reset_done().read().$name() {}
+                    },
                     tx_dreq: $tx_dreq,
                     rx_dreq: $rx_dreq,
                 };
@@ -618,8 +624,20 @@ macro_rules! impl_instance {
     };
 }
 
-impl_instance!(SPI0, pac::dma::vals::TreqSel::Spi0Tx, pac::dma::vals::TreqSel::Spi0Rx);
-impl_instance!(SPI1, pac::dma::vals::TreqSel::Spi1Tx, pac::dma::vals::TreqSel::Spi1Rx);
+impl_instance!(
+    SPI0,
+    spi0,
+    set_spi0,
+    pac::dma::vals::TreqSel::Spi0Tx,
+    pac::dma::vals::TreqSel::Spi0Rx
+);
+impl_instance!(
+    SPI1,
+    spi1,
+    set_spi1,
+    pac::dma::vals::TreqSel::Spi1Tx,
+    pac::dma::vals::TreqSel::Spi1Rx
+);
 
 /// CLK pin.
 pub trait ClkPin<T: Instance>: GpioPin {}
