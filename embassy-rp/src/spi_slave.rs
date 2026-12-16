@@ -305,13 +305,18 @@ impl<'d> SpiSlave<'d> {
 
             // Final check before starting, if a transfer was not already started.
             // If we were in an error state, return it to the initial state for the next transfer.
-            if self
-                .state
-                .compare_exchange(STATE_ERROR, STATE_INITIAL, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Err(Error::NotReady);
-            }
+            critical_section::with(|_cs| {
+                let state = self.state.load(Ordering::Relaxed);
+                match state {
+                    STATE_INITIAL => {
+                        return Ok(());
+                    }
+                    _ => {
+                        self.state.store(STATE_INITIAL, Ordering::Relaxed); // TODO
+                        return Err(Error::NotReady);
+                    }
+                }
+            })?;
 
             self.info.regs.cr1().modify(|w| w.set_sse(true));
             // SAFETY: TX remains borrowed through DMA shutdown, as for RX above.
@@ -329,31 +334,39 @@ impl<'d> SpiSlave<'d> {
             let _stop_spi = DropGuard::new((), |()| self.info.regs.cr1().modify(|w| w.set_sse(false)));
 
             // Move into prepared state, awaiting for the CS to start running.
-            if self
-                .state
-                .compare_exchange(STATE_INITIAL, STATE_PREPARED, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err(Error::NotReady);
-            }
+            critical_section::with(|_cs| {
+                let state = self.state.load(Ordering::Relaxed);
+                match state {
+                    STATE_INITIAL => {
+                        self.state.store(STATE_PREPARED, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    _ => {
+                        self.state.store(STATE_INITIAL, Ordering::Relaxed); // TODO
+                        return Err(Error::NotReady);
+                    }
+                }
+            })?;
 
             poll_fn(|cx| {
                 self.waker.register(cx.waker());
 
-                match self
-                    .state
-                    .compare_exchange(STATE_RELEASING, STATE_INITIAL, Ordering::AcqRel, Ordering::Acquire)
-                {
-                    Ok(_) => Poll::Ready(Ok(())),
-                    Err(STATE_ERROR) => {
-                        self.state.store(STATE_INITIAL, Ordering::Release);
-                        Poll::Ready(Err(Error::Interrupted))
+                critical_section::with(|_cs| {
+                    let state = self.state.load(Ordering::Relaxed);
+                    match state {
+                        STATE_RELEASING => {
+                            self.state.store(STATE_INITIAL, Ordering::Relaxed);
+                            return Poll::Ready(Ok(()));
+                        }
+                        STATE_ERROR => {
+                            self.state.store(STATE_INITIAL, Ordering::Relaxed);
+                            return Poll::Ready(Err(Error::Interrupted));
+                        }
+                        _ => {
+                            return Poll::Pending;
+                        }
                     }
-                    Err(_) => {
-                        // State machine is busy with something else, continue.
-                        Poll::Pending
-                    }
-                }
+                })
             })
             .await?;
             // SPI and DMA transfers are dropped here.
