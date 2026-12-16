@@ -2,19 +2,16 @@
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
-use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Poll;
 
 use embassy_embedded_hal::SetConfig;
 use embassy_hal_internal::Peri;
 use embassy_sync::waitqueue::AtomicWaker;
-pub use embedded_hal_02::spi::{Phase, Polarity};
 
 use crate::dma::{Channel, ChannelInstance};
-use crate::gpio::{self, Flex, Pin as GpioPin, PinNumber};
+use crate::gpio::{self, Flex, Pin as GpioPin};
 use crate::interrupt::typelevel::{Handler, Interrupt};
-use crate::spi::{self, Info, configure_pin};
-pub use crate::spi::{ClkPin, CsPin, Instance, RxPin, TxPin};
+use crate::spi::{self, Info, RxPin, TxPin, configure_pin};
 use crate::{RegExt, dma, interrupt, mode, pac};
 
 // RP2040 exposes the entire transfer-count register as a u32.
@@ -27,6 +24,11 @@ const DMA_MAX_COUNT: usize = {
     r.set_count(u32::MAX);
     r.count() as usize
 };
+
+// Re-exports
+pub use embedded_hal_02::spi::{Phase, Polarity};
+
+pub use crate::spi::{ClkPin, CsPin, Instance};
 
 /// SPI errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,21 +79,21 @@ impl Default for Config {
 /// Serial Peripheral Interface in slave mode.
 pub struct SpiSlave<'d> {
     info: &'static Info,
-    state: &'static State,
     waker: &'static AtomicWaker,
     tx_dma: Option<Channel<'d, mode::Async>>,
     rx_dma: Option<Channel<'d, mode::Async>>,
-    _pins: [Option<Flex<'d>>; 4],
+    _pins: [Option<Flex<'d>>; 3],
+    cs: SpiSlaveCs<'d>,
     phantom: PhantomData<&'d mut ()>,
 }
 
 impl<'d> SpiSlave<'d> {
-    fn new_inner<T: Instance, Cs: GpioPin>(
+    fn new_inner<T: Instance>(
         _spi: Peri<'d, T>,
         clk: Flex<'d>,
         mosi: Option<Flex<'d>>,
         miso: Option<Flex<'d>>,
-        cs: Flex<'d>,
+        cs: SpiSlaveCs<'d>,
         tx_dma: Option<Channel<'d, mode::Async>>,
         rx_dma: Option<Channel<'d, mode::Async>>,
         config: Config,
@@ -112,44 +114,20 @@ impl<'d> SpiSlave<'d> {
             reg.set_txdmae(true);
         });
 
-        let cs_pin_number = cs.pin_number();
-
-        let mut pins = [Some(clk), mosi, miso, Some(cs)];
+        let mut pins = [Some(clk), mosi, miso];
         for pin in pins.iter_mut().flatten() {
             configure_pin(pin);
         }
 
-        Self::setup_cs::<Cs>(cs_pin_number);
-
         Self {
             info: T::info(),
-            state: T::state(),
             waker: T::waker(),
+            cs,
             tx_dma,
             rx_dma,
             _pins: pins,
             phantom: PhantomData,
         }
-    }
-
-    fn setup_cs<Cs: GpioPin>(cs: PinNumber) {
-        let idx = cs.pin() as usize;
-        let pin_group = idx / 8;
-        let pin_num_in_group = idx % 8;
-
-        // Clear potentially old state.
-        cs.io().intr(pin_group).write(|w| {
-            w.set_edge_high(pin_num_in_group, true);
-            w.set_edge_low(pin_num_in_group, true);
-        });
-
-        // Configure our interrupts.
-        cs.int_proc().inte(pin_group).write_set(|w| {
-            w.set_edge_high(pin_num_in_group, true);
-            w.set_edge_low(pin_num_in_group, true);
-        });
-
-        unsafe { Cs::Interrupt::enable() };
     }
 
     /// Apply SPI configuration (polarity) while the driver is disabled.
@@ -200,12 +178,12 @@ impl<'d> SpiSlave<'d> {
         + 'd,
         config: Config,
     ) -> Self {
-        Self::new_inner::<T, Cs>(
+        Self::new_inner::<T>(
             spi,
             Flex::new_unconfigured(clk),
             Some(Flex::new_unconfigured(miso)),
             Some(Flex::new_unconfigured(mosi)),
-            Flex::new_unconfigured(cs),
+            SpiSlaveCs::new(cs),
             Some(Channel::new(tx_dma, irq)),
             Some(Channel::new(rx_dma, irq)),
             config,
@@ -224,12 +202,12 @@ impl<'d> SpiSlave<'d> {
         + 'd,
         config: Config,
     ) -> Self {
-        Self::new_inner::<T, Cs>(
+        Self::new_inner::<T>(
             spi,
             Flex::new_unconfigured(clk),
             Some(Flex::new_unconfigured(mosi)),
             None,
-            Flex::new_unconfigured(cs),
+            SpiSlaveCs::new(cs),
             None,
             Some(Channel::new(rx_dma, irq)),
             config,
@@ -292,8 +270,8 @@ impl<'d> SpiSlave<'d> {
 
         // Note(ordering): following block ensures DMA transfers are dropped before `_cleanup` is run.
         {
-            // SAFETY: Buffers stay borrowed until both Transfer objects are dropped
-            // and stop_dma has retired pending writes. RX is armed before SPI starts.
+            // SAFETY: Buffers stay borrowed until both Transfer objects are dropped.
+            // Arm RX before the SPI is started.
             let _rx_transfer = self.rx_dma.as_mut().map(|rx_dma| unsafe {
                 rx_dma.read(
                     self.info.regs.dr().as_ptr() as *const u8,
@@ -303,23 +281,18 @@ impl<'d> SpiSlave<'d> {
                 )
             });
 
-            // Final check before starting, if a transfer was not already started.
-            // If we were in an error state, return it to the initial state for the next transfer.
-            critical_section::with(|_cs| {
-                let state = self.state.load(Ordering::Relaxed);
-                match state {
-                    STATE_INITIAL => {
-                        return Ok(());
-                    }
-                    _ => {
-                        self.state.store(STATE_INITIAL, Ordering::Relaxed); // TODO
-                        return Err(Error::NotReady);
-                    }
-                }
-            })?;
+            // Preflight check if a transfer was not already started.
+            let cs_state = self.cs.state();
+            if cs_state.falling || cs_state.rising || !cs_state.level {
+                self.cs.clear_latches_by_state(cs_state);
+                return Err(Error::NotReady);
+            }
 
+            // Start the SPI peripheral.
             self.info.regs.cr1().modify(|w| w.set_sse(true));
+
             // SAFETY: TX remains borrowed through DMA shutdown, as for RX above.
+            // Arm TX only after the SPI is started.
             let _tx_transfer = self.tx_dma.as_mut().map(|tx_dma| unsafe {
                 tx_dma.write(
                     tx as *const [u8],
@@ -329,44 +302,51 @@ impl<'d> SpiSlave<'d> {
                 )
             });
 
-            // Declared after the transfers so SPI stops before their abort-on-drop
+            // Note(ordering): declared after the transfers so SPI stops before their abort-on-drop
             // cleanup, including on cancellation and early errors.
             let _stop_spi = DropGuard::new((), |()| self.info.regs.cr1().modify(|w| w.set_sse(false)));
 
-            // Move into prepared state, awaiting for the CS to start running.
-            critical_section::with(|_cs| {
-                let state = self.state.load(Ordering::Relaxed);
-                match state {
-                    STATE_INITIAL => {
-                        self.state.store(STATE_PREPARED, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    _ => {
-                        self.state.store(STATE_INITIAL, Ordering::Relaxed); // TODO
-                        return Err(Error::NotReady);
-                    }
-                }
-            })?;
+            // Final check if a transfer was not already started.
+            let cs_state = self.cs.state();
+            if cs_state.falling || cs_state.rising || !cs_state.level {
+                self.cs.clear_latches_by_state(cs_state);
+                return Err(Error::NotReady);
+            }
 
+            // From now on, a transfer may be started by pulling CS low.
+
+            let mut started = false;
             poll_fn(|cx| {
                 self.waker.register(cx.waker());
 
-                critical_section::with(|_cs| {
-                    let state = self.state.load(Ordering::Relaxed);
-                    match state {
-                        STATE_RELEASING => {
-                            self.state.store(STATE_INITIAL, Ordering::Relaxed);
-                            return Poll::Ready(Ok(()));
-                        }
-                        STATE_ERROR => {
-                            self.state.store(STATE_INITIAL, Ordering::Relaxed);
-                            return Poll::Ready(Err(Error::Interrupted));
-                        }
-                        _ => {
-                            return Poll::Pending;
-                        }
+                if !started {
+                    let cs_state = self.cs.state();
+                    if cs_state.falling {
+                        self.cs.clear_latch(CsLatch::Falling);
+                        started = true;
                     }
-                })
+                }
+
+                if started {
+                    let cs_state = self.cs.state(); // Fresh state
+                    if cs_state.falling {
+                        // Next transfer has already started.
+                        // It is unclear if our buffers now have been contaminated with bytes from the next transfer.
+                        self.cs.clear_latch(CsLatch::Falling);
+                        return Poll::Ready(Err(Error::Interrupted));
+                    }
+
+                    if cs_state.rising {
+                        // Transfer was completed succesfully.
+                        self.cs.clear_latch(CsLatch::Rising);
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+
+                // Configure IRQ that will wake us.
+                self.cs.configure_irqs();
+
+                Poll::Pending
             })
             .await?;
             // SPI and DMA transfers are dropped here.
@@ -408,7 +388,12 @@ impl Drop for SpiSlave<'_> {
             w.set_txdmae(false);
         });
         self.info.regs.cr1().modify(|w| w.set_sse(false));
-        // TODO kill CS interrupt.
+
+        let (pin_group, pin_num_in_group) = self.cs.group_idx();
+        self.cs.pin.pin_number().int_proc().inte(pin_group).write_clear(|w| {
+            w.set_edge_high(pin_num_in_group, true);
+            w.set_edge_low(pin_num_in_group, true);
+        });
     }
 }
 
@@ -430,11 +415,6 @@ impl<T, I: Instance> MisoPin<I> for T where T: TxPin<I> {}
 impl<T, I: Instance> MosiPin<I> for T where T: RxPin<I> {}
 
 trait SlaveInstance {
-    fn state() -> &'static State {
-        static STATE: State = State::new(STATE_INITIAL);
-        &STATE
-    }
-
     fn waker() -> &'static AtomicWaker {
         static WAKER: AtomicWaker = AtomicWaker::new();
         &WAKER
@@ -442,14 +422,6 @@ trait SlaveInstance {
 }
 
 impl<T> SlaveInstance for T where T: spi::SealedInstance {}
-
-type State = AtomicU8;
-
-const STATE_INITIAL: u8 = 0;
-const STATE_PREPARED: u8 = 1;
-const STATE_RUNNING: u8 = 2;
-const STATE_RELEASING: u8 = 3;
-const STATE_ERROR: u8 = 4;
 
 /// Interrupt handler for an SPI [Instance] and the configured [CsPin].
 ///
@@ -470,26 +442,94 @@ impl<I: Instance, T: CsPin<I>> Handler<T::Interrupt> for InterruptHandler<I, T> 
         let pin_group = idx / 8;
         let pin_num_in_group = idx % 8;
 
-        // Fetch masked state for current proc.
-        let ints = pin.int_proc().ints(pin_group).read();
-        let edge_high = ints.edge_high(pin_num_in_group);
-        let edge_low = ints.edge_low(pin_num_in_group);
-
-        // Clear triggered events.
-        pin.io().intr(pin_group).write(|w| {
-            w.set_edge_high(pin_num_in_group, edge_high);
-            w.set_edge_low(pin_num_in_group, edge_low);
+        pin.int_proc().inte(pin_group).write_clear(|w| {
+            w.set_edge_high(pin_num_in_group, true);
+            w.set_edge_low(pin_num_in_group, true);
         });
 
-        let state = I::state();
-        let old_state = state.load(Ordering::Acquire);
-        let new_state = match old_state {
-            STATE_PREPARED if edge_low && !edge_high => STATE_RUNNING,
-            STATE_RUNNING if edge_high && !edge_low => STATE_RELEASING,
-            _ => STATE_ERROR, // STATE_ERROR and others
-        };
-        state.store(new_state, Ordering::Release);
-
         I::waker().wake();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CsState {
+    /// Latched edge high (rising) interrupt.
+    rising: bool,
+
+    /// Latched edge low (falling) interrupt.
+    falling: bool,
+
+    /// Unlatched current level.
+    level: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CsLatch {
+    Falling,
+    Rising,
+}
+
+struct SpiSlaveCs<'d> {
+    pin: Flex<'d>,
+}
+
+impl<'d> SpiSlaveCs<'d> {
+    pub fn new<I: Instance, P: CsPin<I>>(pin: Peri<'d, P>) -> Self {
+        let mut pin = Flex::new_unconfigured(pin);
+        configure_pin(&mut pin);
+
+        let res = Self { pin };
+
+        // Clear potentially old state.
+        res.clear_latch(CsLatch::Falling);
+        res.clear_latch(CsLatch::Rising);
+
+        // Do not configure IRQ until we are awaiting.
+
+        // But enable IRQ globally.
+        unsafe { P::Interrupt::enable() };
+
+        res
+    }
+
+    fn group_idx(&self) -> (usize, usize) {
+        let idx = self.pin.pin_number().pin() as usize;
+        let pin_group = idx / 8;
+        let pin_num_in_group = idx % 8;
+        (pin_group, pin_num_in_group)
+    }
+
+    pub fn state(&self) -> CsState {
+        let (pin_group, pin_num_in_group) = self.group_idx();
+        let intr = self.pin.pin_number().io().intr(pin_group).read();
+        CsState {
+            rising: intr.edge_high(pin_num_in_group),
+            falling: intr.edge_low(pin_num_in_group),
+            level: intr.level_high(pin_num_in_group),
+        }
+    }
+
+    pub fn clear_latch(&self, latch: CsLatch) {
+        let (pin_group, pin_num_in_group) = self.group_idx();
+        self.pin.pin_number().io().intr(pin_group).write(|w| {
+            w.set_edge_high(pin_num_in_group, latch == CsLatch::Rising);
+            w.set_edge_low(pin_num_in_group, latch == CsLatch::Falling);
+        })
+    }
+
+    pub fn clear_latches_by_state(&self, state: CsState) {
+        let (pin_group, pin_num_in_group) = self.group_idx();
+        self.pin.pin_number().io().intr(pin_group).write(|w| {
+            w.set_edge_high(pin_num_in_group, state.rising);
+            w.set_edge_low(pin_num_in_group, state.falling);
+        })
+    }
+
+    pub fn configure_irqs(&self) {
+        let (pin_group, pin_num_in_group) = self.group_idx();
+        self.pin.pin_number().int_proc().inte(pin_group).write_set(|w| {
+            w.set_edge_high(pin_num_in_group, true);
+            w.set_edge_low(pin_num_in_group, true);
+        });
     }
 }
