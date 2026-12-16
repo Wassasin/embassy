@@ -21,14 +21,15 @@ use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_rp::gpio::{self, Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, DMA_CH3, PIN_1};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, DMA_CH2, DMA_CH3, PIN_1, SPI0};
+use embassy_rp::time::Hertz;
 use embassy_rp::{bind_interrupts, dma, spi, spi_slave};
 use embassy_time::Timer;
 use panic_probe as _;
 
 bind_interrupts!(struct Irqs {
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>, dma::InterruptHandler<DMA_CH1>, dma::InterruptHandler<DMA_CH2>, dma::InterruptHandler<DMA_CH3>;
-    IO_IRQ_BANK0 => gpio::InterruptHandler<PIN_1>;
+    IO_IRQ_BANK0 => spi_slave::InterruptHandler<SPI0, PIN_1>;
 });
 
 #[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
@@ -41,6 +42,9 @@ async fn main(_spawner: Spawner) {
     let master_mosi = p.PIN_11;
     let master_clk = p.PIN_10;
     let master_cs = Output::new(p.PIN_13, Level::High);
+
+    // Allow time for the CS pin to get to High.
+    Timer::after_millis(1).await;
 
     // Slave wiring on SPI0
     let slave_miso = p.PIN_3; // SPI0 TX
@@ -80,18 +84,20 @@ async fn main(_spawner: Spawner) {
         let mut spi = master_spi;
         let mut cs = master_cs;
 
+        // Allow the slave operation to arm before asserting CS.
+        Timer::after_millis(1).await;
+
         loop {
             let tx_buf = [1_u8, 2, 3, 4, 5, 6];
             let mut rx_buf = [0_u8; 6];
 
-            // Allow the slave operation to arm before asserting CS.
-            Timer::after_millis(1).await;
             cs.set_low();
             spi.transfer(&mut rx_buf, &tx_buf).await.unwrap();
             cs.set_high();
-
             info!("Master: TX: {:x} RX: {:x}", tx_buf, rx_buf);
-            Timer::after_secs(1).await;
+
+            // Give time to the slave to start a new transfer.
+            Timer::after_millis(500).await;
         }
     };
 

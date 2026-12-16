@@ -1214,7 +1214,7 @@ pub(crate) trait SealedPin {
 }
 
 /// Per-pin items that only exist on concrete pin types.
-trait SealedPinStatic {
+pub(crate) trait SealedPinStatic {
     /// This pin's number.
     const PIN_NUMBER: PinNumber;
 

@@ -1,18 +1,21 @@
 //! Serial Peripheral Interface in slave mode.
-use core::future::{Future, poll_fn};
+use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
+use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Poll;
 
 use embassy_embedded_hal::SetConfig;
 use embassy_hal_internal::Peri;
+use embassy_sync::waitqueue::AtomicWaker;
 pub use embedded_hal_02::spi::{Phase, Polarity};
 
 use crate::dma::{Channel, ChannelInstance};
-use crate::gpio::{self, Flex, Pin as GpioPin};
+use crate::gpio::{self, Flex, Pin as GpioPin, PinNumber};
+use crate::interrupt::typelevel::{Handler, Interrupt};
+use crate::spi::{self, Info, configure_pin};
 pub use crate::spi::{ClkPin, CsPin, Instance, RxPin, TxPin};
-use crate::spi::{Info, configure_pin};
-use crate::{dma, interrupt, mode, pac};
+use crate::{RegExt, dma, interrupt, mode, pac};
 
 // RP2040 exposes the entire transfer-count register as a u32.
 #[cfg(feature = "rp2040")]
@@ -38,6 +41,9 @@ pub enum Error {
     DmaError,
     /// CS was low or changed before buffers were armed.
     NotReady,
+    /// During handling of an in-progress transfer,
+    /// a new transfer was already started by the Master.
+    Interrupted,
     /// A transfer was issued that is not supported by this driver.
     Unsupported,
 }
@@ -71,20 +77,21 @@ impl Default for Config {
 /// Serial Peripheral Interface in slave mode.
 pub struct SpiSlave<'d> {
     info: &'static Info,
+    state: &'static State,
+    waker: &'static AtomicWaker,
     tx_dma: Option<Channel<'d, mode::Async>>,
     rx_dma: Option<Channel<'d, mode::Async>>,
-    cs: Flex<'d, mode::Async>,
-    _pins: [Option<Flex<'d>>; 3],
+    _pins: [Option<Flex<'d>>; 4],
     phantom: PhantomData<&'d mut ()>,
 }
 
 impl<'d> SpiSlave<'d> {
-    fn new_inner<T: Instance>(
+    fn new_inner<T: Instance, Cs: GpioPin>(
         _spi: Peri<'d, T>,
         clk: Flex<'d>,
         mosi: Option<Flex<'d>>,
         miso: Option<Flex<'d>>,
-        mut cs: Flex<'d, mode::Async>,
+        cs: Flex<'d>,
         tx_dma: Option<Channel<'d, mode::Async>>,
         rx_dma: Option<Channel<'d, mode::Async>>,
         config: Config,
@@ -105,20 +112,44 @@ impl<'d> SpiSlave<'d> {
             reg.set_txdmae(true);
         });
 
-        let mut pins = [Some(clk), mosi, miso];
+        let cs_pin_number = cs.pin_number();
+
+        let mut pins = [Some(clk), mosi, miso, Some(cs)];
         for pin in pins.iter_mut().flatten() {
             configure_pin(pin);
         }
-        configure_pin(&mut cs);
+
+        Self::setup_cs::<Cs>(cs_pin_number);
 
         Self {
             info: T::info(),
-            cs,
+            state: T::state(),
+            waker: T::waker(),
             tx_dma,
             rx_dma,
             _pins: pins,
             phantom: PhantomData,
         }
+    }
+
+    fn setup_cs<Cs: GpioPin>(cs: PinNumber) {
+        let idx = cs.pin() as usize;
+        let pin_group = idx / 8;
+        let pin_num_in_group = idx % 8;
+
+        // Clear potentially old state.
+        cs.io().intr(pin_group).write(|w| {
+            w.set_edge_high(pin_num_in_group, true);
+            w.set_edge_low(pin_num_in_group, true);
+        });
+
+        // Configure our interrupts.
+        cs.int_proc().inte(pin_group).write_set(|w| {
+            w.set_edge_high(pin_num_in_group, true);
+            w.set_edge_low(pin_num_in_group, true);
+        });
+
+        unsafe { Cs::Interrupt::enable() };
     }
 
     /// Apply SPI configuration (polarity) while the driver is disabled.
@@ -165,16 +196,16 @@ impl<'d> SpiSlave<'d> {
         rx_dma: Peri<'d, RxDma>,
         irq: impl interrupt::typelevel::Binding<TxDma::Interrupt, dma::InterruptHandler<TxDma>>
         + interrupt::typelevel::Binding<RxDma::Interrupt, dma::InterruptHandler<RxDma>>
-        + interrupt::typelevel::Binding<Cs::Interrupt, gpio::InterruptHandler<Cs>>
+        + interrupt::typelevel::Binding<Cs::Interrupt, InterruptHandler<T, Cs>>
         + 'd,
         config: Config,
     ) -> Self {
-        Self::new_inner(
+        Self::new_inner::<T, Cs>(
             spi,
             Flex::new_unconfigured(clk),
             Some(Flex::new_unconfigured(miso)),
             Some(Flex::new_unconfigured(mosi)),
-            Flex::new_async(cs, irq),
+            Flex::new_unconfigured(cs),
             Some(Channel::new(tx_dma, irq)),
             Some(Channel::new(rx_dma, irq)),
             config,
@@ -193,12 +224,12 @@ impl<'d> SpiSlave<'d> {
         + 'd,
         config: Config,
     ) -> Self {
-        Self::new_inner(
+        Self::new_inner::<T, Cs>(
             spi,
             Flex::new_unconfigured(clk),
             Some(Flex::new_unconfigured(mosi)),
             None,
-            Flex::new_async(cs, irq),
+            Flex::new_unconfigured(cs),
             None,
             Some(Channel::new(rx_dma, irq)),
             config,
@@ -273,7 +304,12 @@ impl<'d> SpiSlave<'d> {
             });
 
             // Final check before starting, if a transfer was not already started.
-            if self.cs.is_low() {
+            // If we were in an error state, return it to the initial state for the next transfer.
+            if self
+                .state
+                .compare_exchange(STATE_ERROR, STATE_INITIAL, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 return Err(Error::NotReady);
             }
 
@@ -292,18 +328,34 @@ impl<'d> SpiSlave<'d> {
             // cleanup, including on cancellation and early errors.
             let _stop_spi = DropGuard::new((), |()| self.info.regs.cr1().modify(|w| w.set_sse(false)));
 
-            let cs_pin = self.cs.pin_number();
-            let cs_end = self.cs.wait_for_rising_edge();
-            let mut cs_end = core::pin::pin!(cs_end);
-
-            // Briefly check if the transfer was sneakily started and stopped between starting SPI and now.
-            if !cs_pin.gpio().status().read().infrompad()
-                || poll_fn(|cx| Poll::Ready(cs_end.as_mut().poll(cx).is_ready())).await
+            // Move into prepared state, awaiting for the CS to start running.
+            if self
+                .state
+                .compare_exchange(STATE_INITIAL, STATE_PREPARED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
             {
                 return Err(Error::NotReady);
             }
 
-            cs_end.await;
+            poll_fn(|cx| {
+                self.waker.register(cx.waker());
+
+                match self
+                    .state
+                    .compare_exchange(STATE_RELEASING, STATE_INITIAL, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => Poll::Ready(Ok(())),
+                    Err(STATE_ERROR) => {
+                        self.state.store(STATE_INITIAL, Ordering::Release);
+                        Poll::Ready(Err(Error::Interrupted))
+                    }
+                    Err(_) => {
+                        // State machine is busy with something else, continue.
+                        Poll::Pending
+                    }
+                }
+            })
+            .await?;
             // SPI and DMA transfers are dropped here.
         }
 
@@ -343,6 +395,7 @@ impl Drop for SpiSlave<'_> {
             w.set_txdmae(false);
         });
         self.info.regs.cr1().modify(|w| w.set_sse(false));
+        // TODO kill CS interrupt.
     }
 }
 
@@ -362,3 +415,68 @@ pub trait MosiPin<T>: GpioPin {}
 
 impl<T, I: Instance> MisoPin<I> for T where T: TxPin<I> {}
 impl<T, I: Instance> MosiPin<I> for T where T: RxPin<I> {}
+
+trait SlaveInstance {
+    fn state() -> &'static State {
+        static STATE: State = State::new(STATE_INITIAL);
+        &STATE
+    }
+
+    fn waker() -> &'static AtomicWaker {
+        static WAKER: AtomicWaker = AtomicWaker::new();
+        &WAKER
+    }
+}
+
+impl<T> SlaveInstance for T where T: spi::SealedInstance {}
+
+type State = AtomicU8;
+
+const STATE_INITIAL: u8 = 0;
+const STATE_PREPARED: u8 = 1;
+const STATE_RUNNING: u8 = 2;
+const STATE_RELEASING: u8 = 3;
+const STATE_ERROR: u8 = 4;
+
+/// Interrupt handler for an SPI [Instance] and the configured [CsPin].
+///
+/// Binds to the IO interrupt for the configured pin.
+///
+/// The handler only services its own pin, so the same interrupt can also be bound to
+/// the [gpio::InterruptHandler] for other pins for example.
+///
+/// Do not bind it to multiple handlers for the same pin.
+pub struct InterruptHandler<I: Instance, T: CsPin<I>> {
+    _phantom: PhantomData<(I, T)>,
+}
+
+impl<I: Instance, T: CsPin<I>> Handler<T::Interrupt> for InterruptHandler<I, T> {
+    unsafe fn on_interrupt() {
+        let pin = T::PIN_NUMBER;
+        let idx = pin.pin() as usize;
+        let pin_group = idx / 8;
+        let pin_num_in_group = idx % 8;
+
+        // Fetch masked state for current proc.
+        let ints = pin.int_proc().ints(pin_group).read();
+        let edge_high = ints.edge_high(pin_num_in_group);
+        let edge_low = ints.edge_low(pin_num_in_group);
+
+        // Clear triggered events.
+        pin.io().intr(pin_group).write(|w| {
+            w.set_edge_high(pin_num_in_group, edge_high);
+            w.set_edge_low(pin_num_in_group, edge_low);
+        });
+
+        let state = I::state();
+        let old_state = state.load(Ordering::Acquire);
+        let new_state = match old_state {
+            STATE_PREPARED if edge_low && !edge_high => STATE_RUNNING,
+            STATE_RUNNING if edge_high && !edge_low => STATE_RELEASING,
+            _ => STATE_ERROR, // STATE_ERROR and others
+        };
+        state.store(new_state, Ordering::Release);
+
+        I::waker().wake();
+    }
+}
